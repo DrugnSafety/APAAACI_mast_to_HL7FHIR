@@ -50,7 +50,9 @@ class Settings(BaseSettings):
     llm_backend: str = Field(default="openai", alias="LLM_BACKEND")
     ollama_base_url: str = Field(default="", alias="OLLAMA_BASE_URL")
     ollama_api_key: str = Field(default="", alias="OLLAMA_API_KEY")
-    ollama_vision_model: str = Field(default="qwen3.8:27b", alias="OLLAMA_VISION_MODEL")
+    # 2026-12-12: qwen3.8:27b → qwen4:35b-a3b. 실제 결과지 29장에서 양성 누락 26/98 → 1/98, 장당 363초 → 115초
+    # (docs/ocr_eval_2026-10-09 9절). medgemma:27b 는 행을 지어내 OCR 에 쓰지 않는다.
+    ollama_vision_model: str = Field(default="qwen4:35b-a3b", alias="OLLAMA_VISION_MODEL")
     ollama_chat_model: str = Field(default="gpt-oss:120b", alias="OLLAMA_CHAT_MODEL")
     ollama_timeout: int = Field(default=600, alias="OLLAMA_TIMEOUT")
     # 생각(thinking) 모델의 추론 단계. OCR 은 끈다 — qwen3.8:27b 로 69행 보고서가 19분 → 수십 초.
@@ -65,6 +67,8 @@ class Settings(BaseSettings):
     # 누운(가로) 사진을 Tesseract OSD 로 세운다(2026-10-09 실측: 회전 사진 5장 정밀도 74~87% → 97~100%)
     ocr_auto_rotate: bool = Field(default=True, alias="OCR_AUTO_ROTATE")
     ocr_double_read: bool = Field(default=True, alias="OCR_DOUBLE_READ")
+    # 모델 응답 원문을 output/debug 에 남긴다. 원문에는 환자명·등록번호·결과가 들어 있으므로 기본은 끈다.
+    ocr_debug_dump: bool = Field(default=False, alias="OCR_DEBUG_DUMP")
     ocr_reasoning_effort: str = Field(default="low", alias="OCR_REASONING_EFFORT")
     # 전용 OCR 텍스트 층(현재 Tesseract) — 행 순서 확인용 참고. 측정 결과에 따라 기본 끔
     ocr_text_layer: bool = Field(default=False, alias="OCR_TEXT_LAYER")

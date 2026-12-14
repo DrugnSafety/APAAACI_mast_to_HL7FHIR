@@ -7,14 +7,48 @@
 | 설정(.env) | 기본값 | 뜻 |
 |---|---|---|
 | `LLM_BACKEND` | openai | 화면에서 고르지 않았을 때 |
+| `OPENAI_VISION_MODEL` | gpt-6-luna | OpenAI OCR |
+| `OPENAI_CHAT_MODEL` | gpt-6-luna | OpenAI 상담·번역. 기본 엔진이 OpenAI 이므로 상담 기본 모델이다 |
+| `OPENAI_BUDGET_MODEL` / `OPENAI_BUDGET_TOKENS` | gpt-5.6-luna / 10,000,000 | 누적 토큰이 한도에 닿기 전에는 이 모델이 OCR·상담·번역을 맡는다. 처음부터 gpt-6-luna 를 쓰려면 `OPENAI_BUDGET_MODEL=` (빈 값) |
 | `OLLAMA_BASE_URL` / `OLLAMA_API_KEY` | (없음) | 연구실 서버 주소·토큰. 커밋 금지 |
-| `OLLAMA_VISION_MODEL` | qwen3.8:27b | OCR |
+| `OLLAMA_VISION_MODEL` | qwen4:35b-a3b | OCR (2026-12-12 에 qwen3.8:27b 에서 바꿈 — 아래 '2026-12-12 모델 갱신') |
 | `OLLAMA_CHAT_MODEL` | gpt-oss:120b | 상담·번역 |
 | `OLLAMA_OCR_REASONING` | none | OCR 은 추론을 끈다 |
 | `OLLAMA_CHAT_REASONING` | low | |
 | `OLLAMA_TIMEOUT` | 600 | 초. SDK 자동 재시도는 끔 |
 
-## 모델 선정 근거 (실측)
+## 2026-12-12 모델 갱신 (실측)
+
+연구실 서버에 2026-12-07 설치된 `qwen4:35b-a3b`, `medgemma:27b` 를 같은 자료로 다시 쟀다.
+상세: [`ocr_eval_2026-10-09/index.html`](ocr_eval_2026-10-09/index.html) 9절.
+
+**OCR** — 실제 결과지 29장(정답 1,419행), 운영 파이프라인(두 번 읽기, 추론 끔)
+
+| 모델 | 재현율 | 정밀도 | 수치 | 양성 누락 | 위양성 | 장당 |
+|---|---|---|---|---|---|---|
+| **qwen4:35b-a3b** | 99.9% | 97.0% | 99.7% | 1/98 | 0 | 115초 |
+| qwen3.8:27b (이전 기본값) | 98.9% | 95.0% | 99.3% | 26/98 | 2 | 363초 |
+| OpenAI gpt-5.4 (참고) | 99.9% | 91.5% | 99.2% | 1/98 | 0 | 74초 |
+| medgemma:27b | 쓰지 않음 | | | | | |
+
+- qwen4 는 프롬프트의 JSON 틀에 있는 키만 돌려준다. 틀에 히스타민·음성 대조 칸이 없던 첫 실행은 양성 누락이 27/98 이었다. 틀에 두 칸을 넣은 뒤 1/98 이 됐다.
+- medgemma:27b 는 8장 표본 가운데 6장을 13분 안에 끝내지 못했다(시간 초과·게이트웨이 504). 끝낸 2장은 검사 종류를 틀리고 행을 지어냈다(재현율 40.0%, 정밀도 26.7%, 위양성 19건). 비전 인코더가 896px 고정이다.
+
+**상담** — 8문항 표본(앱 호출 경로, 추론 low). 스크립트: `scripts/eval_chat_models.py`
+
+| 모델 | 통과 | 평균 시간 | 실패 내용 |
+|---|---|---|---|
+| **gpt-oss:120b** | 8/8 | 10.5초 | — |
+| qwen4:35b-a3b | 5/8 | 17.9초 | 내용은 맞음. 한글 낱말 깨짐 3건('받uger', '꽃 pollen', '아주료') |
+| medgemma:27b | 5/8 | 57.5초 | 범위 밖 질문을 거절하지 않음, 증량 일정을 숫자로 제시, 진료 안내 누락 |
+| OpenAI gpt-6-luna (2026-12-14, `--backend openai`) | 6/8 | 2.5초 | 중국어 진드기 답에 진료 안내 없음 1건. 범위 밖 질문 1건은 거절했으나 판정식에 없는 표현('판단할 수 없어요') |
+
+연구실 서버의 상담 기본값은 `gpt-oss:120b` 를 유지한다. medgemma 는 thinking 을 지원하지 않는다.
+기본 엔진(OpenAI)의 상담 모델은 `gpt-6-luna` 다(2026-12-14 사용자 결정 재확인). 모델 ID 는 `gpt-6-luna` 이며
+`gpt-6.0-luna` 는 API 가 404 로 거절한다(2026-12-14 실측).
+`reasoning_effort` 를 보내면 400 을 돌려주므로 `complete_chat` 이 그 값을 빼고 한 번 다시 보낸다.
+
+## 모델 선정 근거 (2026-09-24 실측)
 
 **OCR** — 합성 결과지 3장(인쇄본 69행·촬영본·중국어), 한 번 읽기, 추론 끔
 
