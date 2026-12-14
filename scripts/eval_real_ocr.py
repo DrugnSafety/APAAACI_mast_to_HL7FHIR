@@ -106,6 +106,13 @@ def run_one(item: Dict[str, Any], backend: str, model: Optional[str], out_dir: P
     return rec
 
 
+def _read_json(path: Path) -> Dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 — 쓰는 중이거나 깨진 파일은 '모델 모름'으로 본다
+        return {}
+
+
 def _write_json(path: Path, rec: Dict[str, Any]) -> None:
     """원자적 쓰기 — 채점기가 쓰는 도중의 파일을 읽지 않게."""
     tmp = path.with_suffix(".json.tmp")
@@ -151,6 +158,36 @@ def main():
         items = [i for i in items if i["id"] in wanted]
     out_dir = EVAL_DIR / "runs" / (args.tag or args.backend)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # 한 폴더에는 한 모델의 결과만 — 이미 있는 결과는 건너뛰므로, 모델만 바꿔 같은 태그로 돌리면
+    # 옛 모델의 결과가 새 모델의 성적으로 집계된다(2026-12-12 검토). 새 모델은 --tag 를 새로 준다.
+    want_model = args.model or llm_backend.vision_model(args.backend)
+    # --force 는 '이번에 돌리는 사진'만 덮어쓴다 — --ids 로 일부만 고르면 나머지에 옛 모델 결과가 남는다.
+    # 그래서 이번 실행 뒤에도 폴더에 남을 결과(= 다시 돌리지 않는 사진)를 기준으로 본다.
+    rerun_ids = {i["id"] for i in items} if args.force else set()
+    kept = [d for p, d in ((p, _read_json(p)) for p in out_dir.glob("*.json")) if p.stem not in rerun_ids]
+    mixed = sorted({d.get("model") for d in kept if d.get("model") and d.get("model") != want_model})
+    if mixed:
+        sys.exit(f"{out_dir} 에 다른 모델({', '.join(mixed)})의 결과가 남는다 — {want_model} 은 --tag 를 새로 주거나, "
+                 f"--ids 없이 --force 로 전부 다시 돌린다")
+    want_dr = not args.no_double_read
+    other_dr = sorted({str(d.get("double_read")) for d in kept
+                       if "error" not in d and d.get("double_read") is not None and bool(d.get("double_read")) != want_dr})
+    if other_dr:
+        sys.exit(f"{out_dir} 에 판독 방식이 다른 결과(double_read={', '.join(other_dr)})가 남는다 — "
+                 f"두 번 읽기와 1회 판독은 --tag 를 따로 준다")
+    # 전처리·회전·글자층 설정이 다른 결과도 섞지 않는다 — 같은 태그로 옵션만 바꿔 돌리면 옛 결과를 건너뛴다.
+    want_opts = {"rotate": bool(args.rotate), "preprocess": not args.no_preprocess, "text_layer": bool(args.text_layer)}
+    other_opts = sorted({f"{k}={d.get(k)}" for d in kept if "error" not in d
+                         for k, v in want_opts.items() if d.get(k) is not None and bool(d.get(k)) != v})
+    if other_opts:
+        sys.exit(f"{out_dir} 에 실행 옵션이 다른 결과({', '.join(other_opts)})가 남는다 — 옵션을 바꾼 실행은 --tag 를 따로 준다")
+    # 사진 목록의 파일이 바뀌었는데 옛 결과가 남은 경우
+    by_id = {i["id"]: i for i in items}
+    moved = sorted(d.get("id") for d in kept if "error" not in d and d.get("id") in by_id
+                   and d.get("file") and by_id[d["id"]].get("file") and d.get("file") != by_id[d["id"]].get("file"))
+    if moved:
+        sys.exit(f"{out_dir} 의 결과({', '.join(moved)})는 지금 목록과 다른 사진으로 만든 것이다 — --force --ids 로 다시 돌린다")
+
     def _needs_run(i):
         p = out_dir / f"{i['id']}.json"
         if args.force or not p.exists():

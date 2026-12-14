@@ -69,6 +69,11 @@
     'rv.title': '🔎 원본과 대조가 필요해요',
     'rv.remaining': '확인할 행 {n}개가 남았어요. 표시된 행은 원본 결과지와 비교해 고치거나 [확인]을 눌러 주세요.',
     'rv.confirm': '원본 결과지와 대조해 값·환자정보를 확인했습니다',
+    // 행 목록 자체를 믿을 수 없다는 문서 표시(repeated_rows·output_truncated)의 따로 확인 — 체크해야 다음 단계가 열린다
+    'rv.ack_repeated': '행 수를 원본과 대조했고, 되풀이된 행을 지웠어요',
+    'rv.ack_truncated': '원본과 대조해 빠진 행이 없음을 확인했어요',
+    // 판정 요청 뒤 서버가 '문진 뒤 검사 결과가 바뀌었다'(409 panel_changed)고 답해 문진을 새로 받았을 때
+    'q.panel_changed': '검사 결과가 바뀌어 질문을 새로 준비했어요. 다시 답해 주세요.',
     'rv.tab': '확인 필요', 'rv.ok': '확인', 'rv.ok_title': '원본과 같아요 — 이 행을 확인 완료로 표시',
     'rv.need_rows': '표시된 행을 먼저 확인해 주세요', 'rv.need_check': '확인란을 체크해 주세요',
     'flag.class_value_mismatch': 'class 와 수치가 서로 맞지 않아요(행이 밀렸거나 한쪽을 잘못 읽었을 수 있어요)',
@@ -83,6 +88,14 @@
     'flag.second_read_only': '두 번째 판독에서만 찾은 행이에요',
     'flag.first_read_only': '두 번째 판독에서는 이 행을 찾지 못했어요',
     'flag.missing_rows': '인쇄된 번호 중 빠진 행이 있어요',
+    // 서버 services/ocr_validation.py 의 문구와 같다 — 행 표시(interpretation_conflict)·문서 표시(repeated_rows·output_truncated)
+    'flag.interpretation_conflict': '적힌 판정(양성/음성)과 수치·class 가 서로 달라요 — 수치 기준으로 판정했어요',
+    'flag.repeated_rows': '같은 행이 여러 번 되풀이됐어요 — 판독이 반복에 빠졌을 수 있으니 원본과 행 수를 대조해 주세요',
+    'flag.output_truncated': '판독이 중간에 끊겼어요 — 뒤쪽 행이 빠졌을 수 있으니 다시 읽거나 원본과 대조해 주세요',
+    // 행 표시(검증3 W7) — 서버 FLAG_TEXT_KO 와 같은 문구
+    'flag.name_conflict': '영문 이름과 한글 이름이 서로 다른 항원이에요 — 원본과 대조해 주세요',
+    'flag.bound_unparsed': "'<'·'>' 표기를 해석하지 못했어요 — 원본의 수치를 확인해 주세요",
+    'flag.size_value_mismatch': '팽진 크기 표기와 읽은 숫자가 달라요 — 크기 표기 기준으로 계산했어요',
     'flag.patient_name_from_staff': '환자명이 검사자·의사 칸에서 읽혔을 수 있어요',
     'flag.histamine_not_read': '히스타민(양성 대조) 크기를 읽지 못했어요 — 피부반응 판정 기준에 영향',
     'flag.identity_confirm': '환자명·검사일은 원본과 대조해 주세요',
@@ -133,6 +146,7 @@
     'err.file_too_large': '파일이 너무 큽니다. 사진을 잘라 내거나 해상도를 낮춰 더 작은 이미지로 다시 올려 주세요.',
     'err.unsupported_file': '이미지 파일(JPEG·PNG·WEBP·GIF·BMP·TIFF)만 올릴 수 있습니다. PDF 는 사진이나 화면 캡처로 바꿔 올려 주세요.',
     'err.chat_full': '이 결과에 저장할 수 있는 상담 기록이 가득 찼습니다. 상담은 계속할 수 있지만 이후 대화는 기록에 남지 않습니다.',
+    'err.store_unavailable': '결과를 저장하지 못했습니다. 잠시 후 다시 시도해 주세요. 입력한 내용은 그대로 남아 있습니다.',
     'err.retry': '다시 시도',
     'chat.too_long': '질문이 너무 깁니다. {n}자까지 보낼 수 있습니다(지금 {len}자). 줄여서 다시 보내 주세요.',
     'mail.err.rate_limited_wait': '메일을 너무 자주 요청했습니다. {s}초 뒤에 다시 시도해 주세요. 입력한 주소는 그대로 남아 있습니다.',
@@ -186,7 +200,8 @@
     's4.fhir_env': '환경 알러젠 {n}', 's4.fhir_food': '음식 알러젠 {n}',
 
     'dex.season': '시즌', 'dex.oas_foods': '🍎 구강알레르기증후군(OAS) 유발 음식',
-    'dex.oas_note': ' — 생것 섭취 시 입·목 증상 주의, 대개 익히면 완화',
+    // 생것 주의는 OAS 음식이 있으면 늘, 익히면 완화는 서버 oas_cooking_ok === true 일 때만 붙인다(중증·전신 반응 보고 환자에게 안심 문구를 주지 않게)
+    'dex.oas_raw_caution': ' — 생것 섭취 시 입·목 증상 주의', 'dex.oas_cooked_milder': ', 대개 익히면 완화',
     'dex.crossreact_confirmed': '🕵️ 증상으로 확인된 교차반응 음식',
     'dex.biology': '특성·생활사', 'dex.exposure': '주요 노출 환경', 'dex.crossreact': '교차반응', 'dex.avoidance': '회피·관리 수칙',
     'dex.source': ' · 출처: ', 'dex.source_default': '기본값',
@@ -327,6 +342,8 @@
     'dex.control_back': '양성·음성 대조는 검사가 제대로 이루어졌는지 확인하는 기준선입니다. 알러젠이 아니므로 판정하거나 피해야 할 대상이 아닙니다.',
     's1.control_note': '🧪 검사 대조 항목 — 알러젠이 아니므로 양성 수에 세지 않습니다.',
     's1.unknown_note': '목록에 없는 이름 — 그대로 진행할 수 있어요',
+    's1.size_unreadable_note': '팽진 크기를 읽지 못했어요(결과지 표기: {printed}). 원본의 크기를 숫자(mm)로 적거나, 결과지가 이 표기를 양성으로 보고했으면 버튼을 눌러 양성으로 정하세요. 반응이 없었으면 0 을 적으세요',
+    's1.bound_conflict_note': "class {cls} 와 '{vt}' 표기가 서로 반대예요 — 양성/음성 버튼으로는 정할 수 없어요. 원본을 보고 class 나 수치를 고쳐 주세요",
     's4.dl_pdf_file': '📄 PDF 받기', 's4.print': '🖨️ 인쇄', 's4.pdf_making': 'PDF 만드는 중…',
     'pdf.err.not_ready': '{target} 리포트를 아직 만드는 중이라 PDF 를 받을 수 없습니다. 잠시 후 다시 시도해 주세요.',
     'pdf.err.lang_unavailable': '{target} 리포트가 준비되지 않아 PDF 를 받을 수 없습니다. 다른 언어의 PDF 는 화면 언어를 그 언어로 바꾸면 받을 수 있습니다.',
@@ -399,6 +416,9 @@
     'rv.title': '🔎 Please check against the original',
     'rv.remaining': '{n} row(s) left to check. Compare each highlighted row with the original sheet, then correct it or press [OK].',
     'rv.confirm': 'I compared the values and patient details with the original sheet',
+    'rv.ack_repeated': 'I compared the row count with the original and deleted the repeated rows',
+    'rv.ack_truncated': 'I compared with the original and confirmed no rows are missing',
+    'q.panel_changed': 'Your results changed, so the questions were rebuilt. Please answer again.',
     'rv.tab': 'Needs check', 'rv.ok': 'OK', 'rv.ok_title': 'Matches the original — mark this row as checked',
     'rv.need_rows': 'Check the highlighted rows first', 'rv.need_check': 'Tick the confirmation box',
     'flag.class_value_mismatch': 'Class and value do not match (row may have shifted)',
@@ -409,6 +429,12 @@
     'flag.unmapped_name': 'Allergen name not found in the list', 'flag.duplicate_allergen': 'Same allergen twice with different values',
     'flag.double_read_mismatch': 'The two reads disagree', 'flag.second_read_only': 'Found only in the second read',
     'flag.first_read_only': 'Not found in the second read', 'flag.missing_rows': 'Some printed row numbers are missing',
+    'flag.interpretation_conflict': 'The printed verdict (positive/negative) disagrees with the value or class — judged by the numbers',
+    'flag.repeated_rows': 'The same rows repeat many times — the reading may have looped; compare the row count with the original',
+    'flag.output_truncated': 'The reading was cut off — later rows may be missing; read again or compare with the original',
+    'flag.name_conflict': 'The English and Korean names are different allergens — compare with the original',
+    'flag.bound_unparsed': "The '<' / '>' notation could not be read — check the value on the original",
+    'flag.size_value_mismatch': 'The wheal size and the number read differ — calculated from the size',
     'flag.patient_name_from_staff': 'Patient name may come from a staff field',
     'flag.histamine_not_read': 'Histamine control size not read — affects skin test judgement',
     'flag.identity_confirm': 'Check patient name and test date against the original',
@@ -459,6 +485,7 @@
     'err.file_too_large': 'The file is too large. Crop the photo or lower its resolution and upload a smaller image.',
     'err.unsupported_file': 'Only image files (JPEG, PNG, WEBP, GIF, BMP, TIFF) can be uploaded. For a PDF, upload a photo or screenshot instead.',
     'err.chat_full': 'The saved chat history for these results is full. You can keep asking, but further messages will not be saved.',
+    'err.store_unavailable': 'The results could not be saved. Please try again in a moment. What you entered is still here.',
     'err.retry': 'Try again',
     'chat.too_long': 'Your question is too long. You can send up to {n} characters (currently {len}). Please shorten it and send again.',
     'mail.err.rate_limited_wait': 'Too many email requests. Please try again in {s} seconds. The address you entered is still here.',
@@ -512,7 +539,7 @@
     's4.fhir_env': 'Environmental {n}', 's4.fhir_food': 'Food {n}',
 
     'dex.season': 'Season', 'dex.oas_foods': '🍎 Oral allergy syndrome (OAS) foods',
-    'dex.oas_note': ' — mouth/throat symptoms with raw food; usually milder when cooked',
+    'dex.oas_raw_caution': ' — mouth/throat symptoms with raw food', 'dex.oas_cooked_milder': '; usually milder when cooked',
     'dex.crossreact_confirmed': '🕵️ Cross-reactive foods confirmed by symptoms',
     'dex.biology': 'Biology', 'dex.exposure': 'Main exposure', 'dex.crossreact': 'Cross-reactivity', 'dex.avoidance': 'Avoidance & management',
     'dex.source': ' · Source: ', 'dex.source_default': 'default',
@@ -651,6 +678,8 @@
     'dex.control_back': 'Positive and negative controls are reference lines that show the test itself worked. They are not allergens, so there is nothing to judge or avoid.',
     's1.control_note': '🧪 Test control line — not an allergen, so it is not counted as a positive.',
     's1.unknown_note': 'Not on our list — you can continue with this name as it is',
+    's1.size_unreadable_note': 'The wheal size could not be read (printed on the sheet: {printed}). Enter the size from the original as a number (mm), or press the button to set Positive if the sheet reports this as positive. If there was no reaction, enter 0',
+    's1.bound_conflict_note': "Class {cls} and '{vt}' contradict each other — the positive/negative button cannot settle this. Check the original and correct the class or the value",
     's4.dl_pdf_file': '📄 Download PDF', 's4.print': '🖨️ Print', 's4.pdf_making': 'Preparing PDF…',
     'pdf.err.not_ready': 'The {target} report is still being prepared, so its PDF cannot be downloaded yet. Please try again in a moment.',
     'pdf.err.lang_unavailable': 'The {target} report is not available, so its PDF cannot be downloaded. To get the PDF in another language, switch the screen to that language.',
@@ -723,6 +752,9 @@
     'rv.title': '🔎 请与原始报告核对',
     'rv.remaining': '还有 {n} 行需要确认。请将标记的行与原始报告对照，修改或点击[确认]。',
     'rv.confirm': '我已将数值和患者信息与原始报告核对',
+    'rv.ack_repeated': '我已对照原件核对行数，并删除了重复的行',
+    'rv.ack_truncated': '我已对照原件，确认没有缺失的行',
+    'q.panel_changed': '检测结果已更改，问题已重新生成，请重新作答。',
     'rv.tab': '需确认', 'rv.ok': '确认', 'rv.ok_title': '与原件一致 — 标记为已确认',
     'rv.need_rows': '请先确认标记的行', 'rv.need_check': '请勾选确认框',
     'flag.class_value_mismatch': '等级与数值不一致（可能串行）',
@@ -733,6 +765,12 @@
     'flag.unmapped_name': '未在列表中找到该过敏原', 'flag.duplicate_allergen': '同一过敏原出现两次且数值不同',
     'flag.double_read_mismatch': '两次读取结果不一致', 'flag.second_read_only': '仅在第二次读取中发现',
     'flag.first_read_only': '第二次读取未找到此行', 'flag.missing_rows': '部分印刷行号缺失',
+    'flag.interpretation_conflict': '标注的判定（阳性/阴性）与数值或等级不一致——已按数值判定',
+    'flag.repeated_rows': '同一行重复出现多次——读取可能陷入循环，请对照原件核对行数',
+    'flag.output_truncated': '读取中途被截断——后面的行可能缺失，请重新读取或对照原件',
+    'flag.name_conflict': '英文名称与韩文名称是不同的过敏原——请对照原件',
+    'flag.bound_unparsed': '无法识别“<”“>”标记——请核对原件上的数值',
+    'flag.size_value_mismatch': '风团大小标记与读取的数字不一致——已按大小标记计算',
     'flag.patient_name_from_staff': '患者姓名可能读自工作人员栏',
     'flag.histamine_not_read': '未读取组胺对照大小 — 影响皮试判定',
     'flag.identity_confirm': '请与原件核对患者姓名和检测日期',
@@ -783,6 +821,7 @@
     'err.file_too_large': '文件过大。请裁剪照片或降低分辨率后，上传更小的图片。',
     'err.unsupported_file': '只能上传图片文件（JPEG、PNG、WEBP、GIF、BMP、TIFF）。PDF 请改为照片或截图后上传。',
     'err.chat_full': '此结果可保存的咨询记录已满。您可以继续提问，但之后的对话不会被保存。',
+    'err.store_unavailable': '无法保存结果，请稍后重试。您输入的内容仍然保留。',
     'err.retry': '重试',
     'chat.too_long': '问题过长。最多可发送 {n} 个字符（当前 {len} 个）。请缩短后重新发送。',
     'mail.err.rate_limited_wait': '邮件请求过于频繁，请在 {s} 秒后重试。您输入的地址仍然保留。',
@@ -836,7 +875,7 @@
     's4.fhir_env': '环境过敏原 {n}', 's4.fhir_food': '食物过敏原 {n}',
 
     'dex.season': '季节', 'dex.oas_foods': '🍎 口腔过敏综合征（OAS）相关食物',
-    'dex.oas_note': ' — 生食时注意口咽症状，煮熟后通常减轻',
+    'dex.oas_raw_caution': ' — 生食时注意口咽症状', 'dex.oas_cooked_milder': '，煮熟后通常减轻',
     'dex.crossreact_confirmed': '🕵️ 经症状确认的交叉反应食物',
     'dex.biology': '特性·生活史', 'dex.exposure': '主要暴露环境', 'dex.crossreact': '交叉反应', 'dex.avoidance': '回避·管理要点',
     'dex.source': ' · 来源：', 'dex.source_default': '默认',
@@ -975,6 +1014,8 @@
     'dex.control_back': '阳性对照和阴性对照是用来确认检测本身是否有效的基准线。它们不是过敏原，因此无需判定，也无需回避。',
     's1.control_note': '🧪 检测对照项目 — 不是过敏原，不计入阳性数。',
     's1.unknown_note': '列表中没有该名称 — 可以按原样继续',
+    's1.size_unreadable_note': '无法读取风团大小（结果单标注：{printed}）。请按原件以数字（mm）填写大小；如果结果单将此标注报告为阳性，请按按钮设为阳性。如果没有反应，请填写 0',
+    's1.bound_conflict_note': '等级 {cls} 与“{vt}”相互矛盾——无法用阳性/阴性按钮判定。请对照原件修改等级或数值',
     's4.dl_pdf_file': '📄 下载 PDF', 's4.print': '🖨️ 打印', 's4.pdf_making': '正在生成 PDF…',
     'pdf.err.not_ready': '{target}报告仍在生成中，暂时无法下载 PDF。请稍后再试。',
     'pdf.err.lang_unavailable': '{target}报告未能准备好，无法下载 PDF。如需其他语言的 PDF，请先将界面切换为该语言。',
@@ -1039,7 +1080,8 @@
       return s > 0 ? t('err.rate_limited', { s }) : t('err.rate_limited_soon');
     }
     if (code === 'payload_too_large') return t('err.file_too_large');   // 요청 본문 한도에 먼저 걸린 큰 파일
-    if (code === 'file_too_large' || code === 'unsupported_file' || code === 'chat_full') return t('err.' + code);
+    // store_unavailable(503): 서버 저장소가 잠시 막혔다 — 서버의 한국어 문구 대신 화면 언어로 '잠시 후 다시'를 알린다
+    if (code === 'file_too_large' || code === 'unsupported_file' || code === 'chat_full' || code === 'store_unavailable') return t('err.' + code);
     return null;
   }
 

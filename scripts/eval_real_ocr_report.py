@@ -50,10 +50,33 @@ RUN_LABELS = {
     "ollama_rotated": "Ollama qwen3.8:27b (회전 보정)",
 }
 
+# 모델 갱신 재측정(--update-runs) 의 표시 이름. 기준 runs(openai, ollama) 는 그대로 두고 옆에 나란히 싣는다.
+UPDATE_LABELS = {
+    "ollama_qwen4": "qwen4:35b-a3b — 첫 실행(JSON 틀 보완 전)",
+    "ollama_medgemma": "Local 신규 — medgemma:27b",
+    "ollama_qwen4_tpl": "qwen4:35b-a3b + JSON 틀 보완(대조 칸 추가)",
+    "ollama_qwen4_v2": "qwen4:35b-a3b — 보완 후 전체 재측정",
+}
+
 
 # ----------------------------------------------------------------------------
 # 값 정규화
 # ----------------------------------------------------------------------------
+def _contains_whole(a: str, b: str) -> bool:
+    """한쪽 이름이 다른 쪽에 '낱말 단위로' 들어 있는가.
+
+    글자 단위 포함으로 보면 'pea' 가 'peanut' 에, 'cat' 이 'catfish' 에 들어가 서로 다른 항원이 0.9 로
+    짝지어진다 — 정답의 Pea 를 Peanut 으로 읽어도 재현율·양성 판정이 100% 가 된다(2026-12-12 검토).
+    영문은 낱말 경계에서만 포함으로 보고, 띄어쓰기가 없는 한글·한자는 글자 포함을 그대로 쓴다.
+    """
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if short not in long_:
+        return False
+    if not re.search(r"[a-z]", short):
+        return True
+    return re.search(r"(?<![a-z0-9])" + re.escape(short) + r"(?![a-z0-9])", long_) is not None
+
+
 def _num(v) -> Optional[float]:
     if v is None or v == "":
         return None
@@ -181,7 +204,7 @@ class Matcher:
             for b in dict.fromkeys((g_en, g_ko, g_raw)):      # 같은 문자열은 한 번만 비교
                 if not b:
                     continue
-                if (a in b or b in a) and min(len(a), len(b)) >= 3:
+                if min(len(a), len(b)) >= 3 and _contains_whole(a, b):
                     best = max(best, 0.9)
                 ta, tb = set(a.split()), set(b.split())
                 if ta and tb and len(ta & tb) == min(len(ta), len(tb)) and any(len(w) >= 3 for w in ta & tb):
@@ -646,6 +669,7 @@ small{color:var(--muted)}
 <h1>실제 알레르기 결과지 OCR 평가</h1>
 <p class="lede" id="lede"></p>
 <div class="toc" id="toc"></div>
+<p id="mu-banner" style="display:none;border-left:3px solid var(--c2);padding:8px 12px;background:rgba(127,127,127,.08);border-radius:0 8px 8px 0"></p>
 
 <h2 id="s1">1. 과정</h2>
 <div class="flow" id="flow"></div>
@@ -678,6 +702,12 @@ small{color:var(--muted)}
 
 <h2 id="s8">8. 재현</h2>
 <pre class="mono" id="repro"></pre>
+
+<div id="s9wrap" style="display:none">
+<h2 id="s9">9. 모델 갱신 재측정</h2>
+<p id="mu-note"></p>
+<div id="mu"></div>
+</div>
 </main>
 <div class="tooltip" id="tip"></div>
 <script id="data" type="application/json">__DATA__</script>
@@ -694,7 +724,7 @@ function hideTip(){tip.style.display='none';}
 
 // ---- 1. 과정
 document.getElementById('lede').textContent = D.lede;
-document.getElementById('toc').innerHTML = ['과정','전체 결과','모델 간 일치도','사진별 결과','사진별 상세','오류 포인트','고도화 방안','재현'].map((t,i)=>`<a href="#s${i+1}">${i+1}. ${t}</a>`).join('');
+document.getElementById('toc').innerHTML = ['과정','전체 결과','모델 간 일치도','사진별 결과','사진별 상세','오류 포인트','고도화 방안','재현'].concat((D.model_updates||[]).length ? ['모델 갱신 재측정'] : []).map((t,i)=>`<a href="#s${i+1}">${i+1}. ${t}</a>`).join('');
 document.getElementById('flow').innerHTML = D.flow.map((s,i)=>`<span>${esc(s)}</span>${i<D.flow.length-1?'<em>→</em>':''}`).join('');
 document.getElementById('method').innerHTML = D.method;
 
@@ -891,6 +921,36 @@ if (expRuns.length) {
   });
   document.getElementById('experiments').innerHTML = h;
 }
+
+// ---- 9. 모델 갱신 재측정 — 새 모델 run 을 '같은 사진'의 기준 모델과 나란히
+const MU = D.model_updates || [];
+if (MU.length) {
+  document.getElementById('s9wrap').style.display = '';
+  document.getElementById('mu-note').innerHTML = D.model_update_note || '';
+  const MM = [['recall','행 재현율',1,1],['precision','행 정밀도',1,1],['value_acc','수치 정확도',1,1],['class_acc','class 정확도',1,1],['size_acc','팽진 크기 정확도',1,1],
+              ['missed_positive','양성 누락',0,0],['false_positive','위양성',0,0],['extra_rows','정답에 없는 행',0,0],['duplicate_rows','중복행',0,0],['missed_rows','누락 행',0,0],['errors','실패(오류) 장수',0,0],['seconds_mean','장당 초',0,0]];
+  const cell = (a,k,p) => !a ? '—' : (p ? pct(a[k]) : (k==='missed_positive' ? `${a[k]}/${a.truth_positive}` : fmt(a[k])));
+  let h = '';
+  MU.forEach(mu => {
+    const a = mu.aggregate, bases = RUNS.filter(r => mu.baseline[r] && mu.baseline[r].images);
+    const ref = mu.baseline.ollama || mu.baseline[RUNS[RUNS.length-1]];
+    h += `<h3><span class="pill" style="border-color:var(--c2);color:var(--c2)">${esc(mu.label)}</span><small>${a.images}장${mu.full_set?' (전체)':' (표본: '+esc(mu.images.join(', '))+')'} · ${mu.double_read===false?'1회 판독':'두 번 읽기'} · 끝낸 사진 ${(mu.scored||mu.images).length}장 · 실패 ${a.errors}장</small></h3>`;
+    h += `<div class="tbl-wrap"><table><tr><th>지표 <small>(끝낸 ${(mu.scored||mu.images).length}장 기준${a.errors ? ' — ' + esc((mu.scored||[]).join(', ')) : ''})</small></th><th class="num">${esc(mu.label)}</th>${bases.map(r=>`<th class="num" style="color:${COL[r]}">${esc(LBL[r])}</th>`).join('')}</tr>`
+      + MM.map(([k,l,p,hi]) => { const v = a[k], bv = ref ? ref[k] : null; const cmp = (v==null||bv==null||v===bv) ? '' : ((hi ? v>bv : v<bv) ? 'good' : 'bad');
+          return `<tr><td>${l}</td><td class="num ${cmp}"><b>${cell(a,k,p)}</b></td>${bases.map(r=>`<td class="num">${cell(mu.baseline[r],k,p)}</td>`).join('')}</tr>`; }).join('')
+      + `</table></div><p><small>색은 기존 Local 모델(qwen3.8:27b)과 비교한 방향이다 — 초록은 개선, 빨강은 악화.</small></p>`;
+    h += `<details><summary>사진별 — ${esc(mu.label)}</summary><div class="tbl-wrap"><table><tr><th>id</th><th class="num">정답 행</th><th class="num">읽은 행</th><th class="num">누락</th><th class="num">없는 행</th><th class="num">중복</th><th class="num">양성 누락</th><th class="num">위양성</th><th class="num">수치</th><th class="num">class</th><th class="num">초</th><th class="num">기존 Local 초</th></tr>`
+      + mu.images.map(id => { const s = mu.per_image[id] || {}; const im = D.images.find(x => x.id === id); const b = im && im.scores.ollama;
+          if (s.error) return `<tr><td class="mono">${id}</td><td colspan="11" class="bad">${esc(s.error)}</td></tr>`;
+          return `<tr><td class="mono">${id}</td><td class="num">${fmt(s.truth_rows)}</td><td class="num ${s.ocr_rows>s.truth_rows*1.2?'bad':''}">${fmt(s.ocr_rows)}</td><td class="num">${fmt(s.missed_rows)}</td><td class="num ${s.extra_rows?'bad':''}">${fmt(s.extra_rows)}</td><td class="num">${fmt(s.duplicate_rows)}</td><td class="num ${s.missed_positive?'bad':''}">${fmt(s.missed_positive)}/${fmt(s.truth_positive)}</td><td class="num ${s.false_positive?'bad':''}">${fmt(s.false_positive)}</td><td class="num">${pct(s.value_acc)}</td><td class="num">${pct(s.class_acc)}</td><td class="num">${fmt(s.seconds)}</td><td class="num">${b && !b.error ? fmt(b.seconds) : '—'}</td></tr>`; }).join('')
+      + `</table></div></details>`;
+  });
+  const MF = D.model_update_findings || [];
+  if (MF.length) h += MF.map(f => `<div class="finding"><h4>${esc(f.title)}</h4><p>${f.body}</p></div>`).join('');
+  document.getElementById('mu').innerHTML = h;
+  const bn = document.getElementById('mu-banner');
+  bn.style.display = ''; bn.innerHTML = `<b>모델 갱신 재측정이 추가됐다.</b> ${MU.map(mu => esc(mu.label) + ' ' + mu.aggregate.images + '장').join(' · ')} — <a href="#s9">9절</a>에서 같은 사진 기준으로 기존 모델과 비교한다.`;
+}
 </script>
 </body>
 </html>
@@ -915,8 +975,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", default="openai,ollama")
     ap.add_argument("--out", default=str(DOC_DIR))
+    ap.add_argument("--update-runs", default="",
+                    help="모델 갱신 재측정 run 태그(쉼표). 기준 runs 와 '같은 사진 집합'으로 나란히 비교해 9절에 싣는다")
     args = ap.parse_args()
     runs = [r.strip() for r in args.runs.split(",") if r.strip()]
+    update_runs = [r.strip() for r in args.update_runs.split(",") if r.strip()]
     out_dir = Path(args.out)
     (out_dir / "img").mkdir(parents=True, exist_ok=True)
 
@@ -1019,6 +1082,44 @@ def main():
             sc = score_image(truth, json.loads(p.read_text(encoding="utf-8")), matcher)
             experiments.setdefault(exp, {})[img_id] = {k: v for k, v in sc.items() if k not in ("rows", "pos_pairs", "patient", "review", "double_read")}
 
+    # 모델 갱신 재측정 — 새 모델 run 을 기준 runs 와 같은 사진 집합으로 다시 집계해 나란히 놓는다.
+    # 표본만 돌린 run(예: 8장)을 29장 전체 수치와 비교하면 사진 구성 차이가 모델 차이로 보인다.
+    model_updates: List[Dict[str, Any]] = []
+    for u in update_runs:
+        u_dir = EVAL_DIR / "runs" / u
+        if not u_dir.exists():
+            print(f"  갱신 run 없음: {u} — 건너뜀")
+            continue
+        u_scores: Dict[str, Dict[str, Any]] = {}
+        u_meta: Dict[str, Any] = {}
+        for p in sorted(u_dir.glob("*.json")):
+            tp = EVAL_DIR / "truth" / f"{p.stem}.json"
+            if not tp.exists():
+                continue
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            u_scores[p.stem] = score_image(json.loads(tp.read_text(encoding="utf-8")), rec, matcher)
+            u_meta.setdefault("model", rec.get("model"))
+            u_meta.setdefault("double_read", rec.get("double_read"))
+        ids = sorted(u_scores)
+        if not ids:
+            continue
+        scored = [i for i in ids if not u_scores[i].get("error")]
+        slim_keys = ("truth_rows", "ocr_rows", "matched", "missed_rows", "extra_rows", "duplicate_rows",
+                     "truth_positive", "missed_positive", "false_positive", "value_acc", "class_acc",
+                     "size_acc", "seconds", "error")
+        model_updates.append({
+            "run": u, "label": UPDATE_LABELS.get(u, u), "model": u_meta.get("model"),
+            "double_read": u_meta.get("double_read"), "images": ids,
+            "full_set": len(ids) == len(scores),
+            "aggregate": aggregate([u_scores[i] for i in ids]),
+            # 같은 사진만 뽑은 기준 모델 집계. 새 모델이 끝내지 못한(오류) 사진은 지표에서 빠지므로
+            # 기준 모델도 '끝낸 사진'만으로 다시 집계한다 — 안 그러면 2장의 성적을 8장의 성적과 견주게 된다.
+            "scored": scored,
+            "baseline": {r: aggregate([scores[i][r] for i in scored if i in scores and r in scores[i]]) for r in runs},
+            "per_image": {i: {k: u_scores[i].get(k) for k in slim_keys if k in u_scores[i]} for i in ids},
+            "taxonomy": error_taxonomy({i: {u: u_scores[i]} for i in ids}, [u]).get(u),
+        })
+
     taxonomy = error_taxonomy(scores, runs)
     findings_path = out_dir / "findings.json"
     findings = json.loads(findings_path.read_text(encoding="utf-8")) if findings_path.exists() else {}
@@ -1038,6 +1139,8 @@ def main():
         "experiment_labels": {"openai_rotated": "회전 보정만(수동)", "openai_v2": "자동 회전 + 병합 중복 제거", "openai_luna": "gpt-6-luna (수정 파이프라인, 모델 교체)", "ollama_v2": "Local: 자동 회전 + 중복 제거"},
         "findings": findings.get("findings") or [], "recommendations": findings.get("recommendations") or [],
         "review": findings.get("review") or [], "review_note": findings.get("review_note") or "",
+        "model_updates": model_updates, "model_update_note": findings.get("model_update_note") or "",
+        "model_update_findings": findings.get("model_update_findings") or [],
         "repro": findings.get("repro") or "python3 scripts/eval_real_ocr.py manifest\npython3 scripts/eval_real_ocr.py run --backend openai --workers 3\npython3 scripts/eval_real_ocr.py run --backend ollama --workers 1\npython3 scripts/eval_real_ocr_report.py --runs openai,ollama",
     }
     (out_dir / "summary.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -1051,6 +1154,15 @@ def main():
         print(f"  양성 누락 {a['missed_positive']}/{a['truth_positive']}  위양성 {a['false_positive']}  10배 {a['x10']}  양성판정 일치 {a['positivity_agree']}% κ={a['positivity_kappa']}")
         print(f"  검사종류 {a['test_type_ok']}/{a['images'] - a['errors']}  환자명 {a['patient']['name']}%  검사일 {a['patient']['test_date']}%  장당 {a['seconds_mean']}초")
         print(f"  검증표시: 임상오류 {a['clin_err_flagged']}/{a['clin_err_rows']} 포착 · 맞는 행 {a['ok_flagged']}/{a['ok_rows']} 표시")
+    for mu in model_updates:
+        a = mu["aggregate"]
+        print(f"\n[갱신 {mu['label']}] {a['images']}장 (오류 {a['errors']})  재현율 {a['recall']}%  정밀도 {a['precision']}%  "
+              f"수치 {a['value_acc']}%  class {a['class_acc']}%  팽진 {a['size_acc']}%  양성 누락 {a['missed_positive']}/{a['truth_positive']}  "
+              f"위양성 {a['false_positive']}  없는행 {a['extra_rows']}  중복 {a['duplicate_rows']}  장당 {a['seconds_mean']}초")
+        for r in runs:
+            b = mu["baseline"].get(r) or {}
+            print(f"    같은 사진의 {r}: 재현율 {b.get('recall')}%  정밀도 {b.get('precision')}%  수치 {b.get('value_acc')}%  class {b.get('class_acc')}%  "
+                  f"양성 누락 {b.get('missed_positive')}/{b.get('truth_positive')}  위양성 {b.get('false_positive')}  장당 {b.get('seconds_mean')}초")
     print(f"\n[모델 간 일치] 행 Jaccard {agreement_aggregate['row_jaccard']}%  수치 {agreement_aggregate['value_agree']}%  class {agreement_aggregate['class_agree']}%  팽진 {agreement_aggregate['size_agree']}%  양성판정 {agreement_aggregate['positivity_agree']}% κ={agreement_aggregate['positivity_kappa']}  둘다맞음/한쪽/둘다틀림 {both_right}/{one_right}/{both_wrong}")
 
 

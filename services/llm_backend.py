@@ -11,6 +11,11 @@
 Ollama 모델 구분(2026-09-24, /api/show 의 capabilities 기준)
   vision 가능: qwen3.8:27b, qwen3.5:35b, gemma4:31b·26b·12b·e4b·e2b, llama4, qwen2.5vl:7b
   chat 전용:   gpt-oss:120b, qwen3:latest, qwen3-coder-next(코딩용)
+2026-12-07 추가 설치(2026-12-12 확인)
+  qwen4:35b-a3b — vision·tools·thinking. 2026-12-12 부터 OCR 기본 모델(docs/ocr_eval_2026-10-09 9절).
+                  프롬프트의 JSON 틀에 있는 키만 돌려준다 — 받아야 할 칸은 틀에 적어야 한다.
+  medgemma:27b  — vision 은 되지만 thinking 없음(reasoning_effort 를 'low' 로 보내면 400 → complete_chat 이 빼고 재시도).
+                  비전 인코더가 896px 고정이라 결과지의 작은 글자를 못 읽고 행을 지어낸다 — OCR 에는 쓰지 않는다.
   해당 없음:   nomic-embed-text-v2-moe(임베딩), x/flux2-klein(이미지 생성)
 """
 from __future__ import annotations
@@ -95,8 +100,16 @@ def is_available(backend: str) -> bool:
 
 
 def active() -> str:
-    """이번 요청이 쓸 백엔드. 요청 선택 → 서버 기본값 → 쓸 수 있는 쪽 순서."""
-    for cand in (_current.get(), normalize(settings.llm_backend), "openai", "ollama"):
+    """이번 요청이 쓸 백엔드. 요청 선택 → 서버 기본값 → 쓸 수 있는 쪽 순서.
+
+    요청이 백엔드를 명시했으면(화면의 'AI 엔진', X-LLM-Backend) 쓸 수 없어도 **다른 쪽으로 바꾸지 않는다** —
+    '연구실 서버'를 고른 환자의 결과지가 설정 누락 때문에 조용히 클라우드로 가면 안 된다(2026-12-12 검토).
+    호출하는 쪽의 is_available(active()) 검사가 거절하게 둔다. 자동 선택은 요청이 고르지 않았을 때만 한다.
+    """
+    chosen = _current.get()
+    if chosen:
+        return chosen
+    for cand in (normalize(settings.llm_backend), "openai", "ollama"):
         if cand and is_available(cand):
             return cand
     return normalize(settings.llm_backend) or "openai"
@@ -197,7 +210,9 @@ def complete_chat(messages, backend: Optional[str] = None, max_tokens: int = 700
     try:
         resp = c.chat.completions.create(**kw)
     except Exception as e:  # noqa: BLE001
-        if "reasoning" in str(e).lower() and kw.pop("reasoning_effort", None):
+        # 생각 기능이 없는 모델(medgemma·gemma 계열)은 Ollama 가 400 `"<model>" does not support thinking`
+        # 으로 거절한다 — 문구에 'reasoning' 이 없으므로 'think' 도 본다(2026-12-12 실측).
+        if any(w in str(e).lower() for w in ("reasoning", "think")) and kw.pop("reasoning_effort", None):
             resp = c.chat.completions.create(**kw)
         else:
             raise

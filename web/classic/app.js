@@ -54,9 +54,11 @@ const S = {
   options: null,
   questionnaire: null,
   answers: {},
+  qRetained: {},             // 숨은 채 남긴 심한 반응 답의 문항 id — 환자가 그 문항을 고치면 지운다(web/shared.js dropHiddenAnswers)
   classify: null,
   chat: { messages: [], suggestions: null, busy: false, hasKey: null },  // 결과 상담
   qLang: null, qState: null,   // 문진을 받아 온 언어와 그 번역 상태('ok' | 'partial' | 'none')
+  qKey: null, classifyKey: null,   // 문진·판정을 받을 때의 양성 목록·입력 — 달라지면 버린다(web/shared.js syncProgress)
   sessionId: null,   // 서버 저장 세션 — 판정(classify)이 발급하고, 이후 재판정·상담·메일이 같은 id 를 쓴다. 새 결과지를 올리면 비운다
   mail: newMail(),   // 결과 이메일 받기 패널 상태
   outputs: {},       // 이번 판정의 언어별 산출물(lang → classify 모양). S.classify 는 지금 화면에 보이는 언어의 것
@@ -64,6 +66,8 @@ const S = {
 };
 
 let REVIEW_TAB = 'measured';  // OCR 검토 표 탭: 'measured'(수치>0) / 'zero'(수치 0·미측정)
+// 새 환자를 시작할 때(resetPatient — web/shared.js) 이 화면만 따로 든 상태도 비운다
+function onPatientReset() { RESULT_TAB = 'allergens'; FHIR_VIEW = 'allergy'; PLACE = null; }
 const t = (k, v) => I18N.t(k, v);   // 화면 문구 번역 (web/i18n.js). 서버 생성 콘텐츠는 한국어.
 const STEPS = () => [0, 1, 2, 3, 4].map(i => t(`c.step.${i}`));
 const catLabel = (c) => { const k = `cat.${c}`; const v = t(k); return v === k ? (c || '') : v; };
@@ -95,20 +99,7 @@ function download(name, text, type = 'application/json') {
   const a = document.createElement('a'); a.href = url; a.download = name; a.click(); URL.revokeObjectURL(url);
 }
 
-function isPositive(r, testType) {
-  if (r.interpretation === 'Positive' || r.interpretation === '양성') return true;
-  if (r.interpretation === 'Negative' || r.interpretation === '음성') return false;
-  return deriveInterp(r, testType) === 'Positive';
-}
-// 수치/Class 로부터 양성/음성 유도 (사용자가 표 값을 수정하면 판정도 갱신)
-// MAST/UniCAP: Class>=1 '또는' 수치>=0.35 이면 양성 (수치를 양성 이상으로 올리면 자동 양성)
-function deriveInterp(r, testType) {
-  if (testType === 'SPT') return ((r.mean_mm ?? r.value ?? 0) >= 3) ? 'Positive' : 'Negative';
-  const cls = (r.class_value != null && String(r.class_value).trim() !== '') ? parseInt(r.class_value) : null;
-  const clsPos = (cls != null && !isNaN(cls)) ? cls >= 1 : false;
-  const valPos = (parseFloat(r.value) || 0) >= 0.35;
-  return (clsPos || valPos) ? 'Positive' : 'Negative';
-}
+// 행의 양성/음성 판정(isPositive·rowInterp·deriveInterp)과 Class 표기 읽기는 서버 규칙을 옮긴 web/shared.js 의 것을 쓴다
 // MAST/UniCAP 특이 IgE 수치(kU/L) → Class(0-6). 표준 CAP 구간.
 function valueToClass(v) {
   v = parseFloat(v); if (isNaN(v)) return null;
@@ -158,16 +149,17 @@ function initEngine() {
 
 /* ---------------- navigation ---------------- */
 function goto(step) {
+  step = Math.min(step, syncProgress());   // 검토를 마치지 않았거나 문진·판정이 지금 입력과 어긋나면 그 단계로는 가지 않는다
   S.step = step; S.maxReached = Math.max(S.maxReached, step);
   if (step === 3) reloadQuestionnaire();   // 다른 언어로 받아 둔 문진이면 화면 언어로 다시 받는다
   window.scrollTo({ top: 0, behavior: 'smooth' });
   render();
 }
-function renderStepper() {
+function renderStepper(limit) {
   const el = $('#stepper');
   el.innerHTML = STEPS().map((label, i) => {
     const cls = i === S.step ? 'active' : (i < S.step ? 'done' : '');
-    const clickable = i <= S.maxReached && i !== S.step ? 'clickable' : '';
+    const clickable = i <= Math.min(S.maxReached, limit) && i !== S.step ? 'clickable' : '';
     return `<div class="step ${cls} ${clickable}" data-step="${i}">
       <div class="dot-row"><span class="num">${i < S.step ? '✓' : i + 1}</span><span class="line"></span></div>
       <span class="label">${esc(label)}</span></div>`;
@@ -177,7 +169,8 @@ function renderStepper() {
 }
 function render() {
   acClose();
-  renderStepper();
+  const limit = syncProgress(); if (S.step > limit) S.step = limit;   // 지금 입력과 맞지 않는 문진·판정은 그리지 않는다(web/shared.js)
+  renderStepper(limit);
   document.body.setAttribute('data-appstep', S.step);  // 모바일 전용 UI(스크리닝=2/문진=3) 스코프용
   const draw = [renderUpload, renderReview, renderScreening, renderQuestionnaire, renderResults][S.step];
   // 문진을 보던 중에 다시 그릴 때(언어 전환 등)는 보던 문항이 화면의 같은 자리에 남게 한다
@@ -243,16 +236,19 @@ function renderUpload() {
 }
 
 async function handleFile(f) {
+  // 새 환자는 읽기 '전에' 시작한다 — 읽는 동안·읽기에 실패해도 이전 환자의 결과가 남지 않고, 나중에 시작한 결과지가 이긴다(web/shared.js)
+  resetPatient(null); renderStepper(0); const seq = PATIENT_SEQ;
   const prev = $('#preview'); prev.src = URL.createObjectURL(f); prev.classList.remove('hidden');
   const msg = $('#uploadMsg');
   msg.innerHTML = `<div class="notice info" style="margin-top:16px"><span class="spinner" style="border-color:var(--brand-soft);border-top-color:var(--brand)"></span> ${t('s0.ocr_reading')}</div>`;
   try {
     const ocr = await API.ocr(f);
-    S.ocr = normalizeOcr(ocr); resetSession();
-    S.ocrConfirmed = false;
+    if (seq !== PATIENT_SEQ) return;   // 기다리는 사이 다른 결과지·데모·직접 입력을 시작했다
+    S.ocr = normalizeOcr(ocr);
     REVIEW_TAB = flaggedCount() ? 'flag' : 'measured';
     goto(1);
   } catch (e) {
+    if (seq !== PATIENT_SEQ) return;
     // 잠시 뒤 다시 보낼 수 있는 오류(요청 과다)는 고른 파일을 그대로 다시 보내는 버튼을 준다
     msg.innerHTML = `<div class="notice warn" style="margin-top:16px"><div>⚠️ ${esc(I18N.errText(e) || e.message)}<br/>${t('s0.ocr_fail_hint')}
       ${e.code === 'rate_limited' ? `<div style="margin-top:8px"><button type="button" class="btn subtle sm" id="ocrRetry">${t('err.retry')}</button></div>` : ''}</div></div>`;
@@ -260,13 +256,17 @@ async function handleFile(f) {
   }
 }
 async function loadDemo() {
-  try { S.ocr = normalizeOcr(await API.demo()); resetSession(); REVIEW_TAB = 'measured'; toast(t('s0.demo_loaded')); goto(1); }
-  catch (e) { toast(t('s0.demo_fail') + e.message); }
+  resetPatient(null); renderStepper(0); const seq = PATIENT_SEQ;   // 새 환자는 받기 전에 시작한다(handleFile 과 같다)
+  try {
+    const ocr = normalizeOcr(await API.demo());
+    if (seq !== PATIENT_SEQ) return;
+    S.ocr = ocr; REVIEW_TAB = 'measured'; toast(t('s0.demo_loaded')); goto(1);
+  } catch (e) { if (seq === PATIENT_SEQ) toast(t('s0.demo_fail') + e.message); }
 }
 function startManual() {
-  S.ocr = { test_type: 'MAST', patient: { name: '', age: null, gender: 'M', test_date: '' }, results: [] };
+  resetPatient({ test_type: 'MAST', patient: { name: '', age: null, gender: 'M', test_date: '' }, results: [] });
   // 새 행은 수치가 비어 있어 '수치 0 항목' 탭에 들어간다 — 그 탭을 열고 알러젠 이름 칸에서 바로 입력을 시작하게 한다
-  resetSession(); addRow(); REVIEW_TAB = 'zero'; goto(1);
+  addRow(); REVIEW_TAB = 'zero'; goto(1);
   const inp = view().querySelector('#tbody input[data-f="allergen_name"]'); if (inp) inp.focus({ preventScroll: true });
 }
 function normalizeOcr(ocr) {
@@ -279,9 +279,10 @@ function normalizeOcr(ocr) {
     index: r.index ?? i + 1, raw_text: r.raw_text || r.allergen_name || '',
     allergen_name: r.allergen_name || '', korean_name: r.korean_name || '',
     value: r.value ?? r.mean_mm ?? null, mean_mm: r.mean_mm ?? null,
-    unit: r.unit || (ocr.test_type === 'SPT' ? 'mm' : 'kU/L'),
+    // 빈 단위 칸은 수치 칸에 찍힌 농도 단위로 채운다(서버 AllergenResult) — kU/L 로 채우면 '>100 IU/L' 이 양성이 된다(검증7 R6-1)
+    unit: effectiveUnit(r) || (ocr.test_type === 'SPT' ? 'mm' : 'kU/L'),
     class_value: r.class_value ?? null, category: r.category || null,
-    interpretation: r.interpretation || (isPositive(r, ocr.test_type) ? 'Positive' : 'Negative'),
+    interpretation: r.interpretation || deriveInterp(r, ocr.test_type, salineMm(ocr)),   // 읽을 수 없는 등급은 음성이 아니라 'Unknown'(확인 필요)
   }));
   return ocr;
 }
@@ -299,7 +300,8 @@ function addRow(data = {}) {
   });
 }
 // 양성 수 — 빈 행(직접 입력으로 막 추가한 행)과 검사 대조(양성·음성 대조선)는 세지 않는다
-function posCount() { return S.ocr.results.filter(r => !rowBlank(r) && !isControl(r) && isPositive(r, S.ocr.test_type)).length; }
+// 검사 대조는 서버와 같은 규칙(testControl — 이름 규칙 + category)으로 뺀다. 서버 build_assessments 는 이름만 'Saline' 인 행도 건너뛴다
+function posCount() { const tt = S.ocr.test_type, sal = salineMm(S.ocr); return S.ocr.results.filter(r => !rowBlank(r) && !testControl(r) && isPositive(r, tt, sal)).length; }
 
 // 검사지에서 추출된 기관/날짜/환자정보를 정보카드로 표시 (있을 때만)
 function renderExtractedMeta(p) {
@@ -320,7 +322,7 @@ function renderExtractedMeta(p) {
 function rowMeasured(r) {
   // '측정된 값'이 있는 행: 수치>0 또는 Class>=1 또는 양성. (0/음성 행은 기본 숨김)
   const v = parseFloat(r.value); const cls = parseInt(r.class_value);
-  return (v > 0) || (!isNaN(cls) && cls >= 1) || isPositive(r, S.ocr.test_type);
+  return (v > 0) || (!isNaN(cls) && cls >= 1) || isPositive(r, S.ocr.test_type, salineMm(S.ocr));
 }
 // 표를 다시 그리지 않고 요약(양성 수·안내 문구·다음 버튼)만 제자리 갱신.
 // 값/Class 를 편집하는 동안 표가 통째로 재렌더되지 않게 하여 편집 중인 셀이 사라지거나
@@ -345,8 +347,14 @@ function flagText(code) {
   const rv = reviewInfo();
   return (rv && rv.flag_text_ko && rv.flag_text_ko[code]) || code;
 }
-function flaggedCount() { return (S.ocr.results || []).filter(r => (r.review_flags || []).length).length; }
-function reviewGateOpen() { return !reviewInfo() || (flaggedCount() === 0 && !!S.ocrConfirmed); }
+// 남은 '확인 필요' 행 = 서버 검증 표시가 있거나 판정을 정할 수 없는 행(읽을 수 없는 Class·엇갈린 Class/수치 — web/shared.js rowFlagged)
+function flaggedCount() { const tt = S.ocr.test_type, sal = salineMm(S.ocr); return (S.ocr.results || []).filter(r => rowFlagged(r, tt, sal)).length; }
+function reviewGateOpen() {
+  const tt = S.ocr.test_type, sal = salineMm(S.ocr);
+  if ((S.ocr.results || []).some(r => rowUnresolved(r, tt, sal))) return false;   // 데모·직접 입력도 판정 없는 행을 넘기지 않는다
+  if (pendingAcks(reviewInfo(), S.ocrAck).length) return false;   // 행 목록을 믿을 수 없다는 표시(되풀이·끊김)는 따로 확인해야 한다
+  return !reviewInfo() || (flaggedCount() === 0 && !!S.ocrConfirmed);
+}
 function refreshReviewGate() {
   const nx = $('#next'); if (nx) nx.disabled = !posCount() || !reviewGateOpen();
   const el = $('#rvRemain'); if (el) el.textContent = flaggedCount();
@@ -361,6 +369,7 @@ function reviewBannerHtml() {
   return `<div class="notice ${n ? 'warn' : 'info'} rv-gate" style="margin-bottom:14px">
     <div><b>${t('rv.title')}</b> — ${t('rv.remaining', { n: `<span id="rvRemain">${n}</span>` })}</div>
     ${docs ? `<ul style="margin:6px 0 0 18px;font-size:13px">${docs}</ul>` : ''}
+    ${reviewAckHtml(rv)}
     <label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-weight:700;cursor:pointer">
       <input type="checkbox" id="rvConfirm" ${S.ocrConfirmed ? 'checked' : ''} /> ${t('rv.confirm')}</label>
     ${model ? `<div class="hint" style="margin-top:6px">OCR: ${esc(model)}</div>` : ''}
@@ -375,30 +384,31 @@ function flagCellHtml(r) {
 
 function renderReview() {
   acClose(); loadAllergenRegistry();
-  const tt = S.ocr.test_type;
+  const tt = S.ocr.test_type, sal = salineMm(S.ocr);   // SPT 생리식염수 대조 — 판정 보정(web/shared.js)
   const isSPT = tt === 'SPT';
   const valueLabel = isSPT ? t('s1.col_value_spt') : t('s1.col_value_ige');
   const allRows = S.ocr.results.map((r, i) => ({ r, i }));
   const { measured: measuredN, zero: zeroN } = reviewCounts(S.ocr.results);
-  const flagN = allRows.filter(({ r }) => (r.review_flags || []).length).length;
+  const flagN = allRows.filter(({ r }) => rowNeedsCheck(r, tt, sal)).length;
   if (REVIEW_TAB === 'flag' && !flagN) REVIEW_TAB = 'measured';
-  const shown = allRows.filter(({ r }) => REVIEW_TAB === 'flag' ? (r.review_flags || []).length
+  const shown = allRows.filter(({ r }) => REVIEW_TAB === 'flag' ? rowNeedsCheck(r, tt, sal)
     : REVIEW_TAB === 'zero' ? rowIsZero(r) : !rowIsZero(r));
   const rows = shown.map(({ r, i }) => {
-    const on = isPositive(r, tt);
+    const st = rowInterp(r, tt, sal); const on = st === 'Positive';
     // SPT 는 Class 개념이 없으므로 비활성화(—). MAST/UniCAP 만 Class 편집.
+    // OCR 이 준 Class 는 임의 문자열일 수 있다 — 속성 값에 넣기 전에 이스케이프한다(따옴표로 속성을 끊고 가짜 '음성' 표시를 만들 수 있었다)
     const classCell = isSPT
       ? `<td style="width:66px;text-align:center;color:var(--text-3)">—</td>`
-      : `<td style="width:66px"><input data-f="class_value" value="${r.class_value ?? ''}" placeholder="0-6" title="${t('s1.class_title')}" /></td>`;
+      : `<td style="width:66px"><input data-f="class_value" value="${esc(r.class_value ?? '')}" placeholder="0-6" title="${t('s1.class_title')}" /></td>`;
     const flagged = (r.review_flags || []).length > 0;
-    return `<tr data-i="${i}" class="${flagged ? 'row-flag' : ''}">
+    return `<tr data-i="${i}" class="${rowNeedsCheck(r, tt, sal) ? 'row-flag' : ''}">
       <td style="color:var(--text-3);width:34px">${i + 1}</td>
       <td><input data-f="allergen_name" value="${esc(r.allergen_name)}" placeholder="${t('s1.ph_allergen')}" aria-label="${t('s1.th_allergen')}" ${AC_ATTRS} />${flagCellHtml(r)}${rowNotesHtml(r)}</td>
       <td><input data-f="korean_name" value="${esc(r.korean_name)}" placeholder="${t('s1.ph_korean')}" aria-label="${t('s1.th_korean')}" ${AC_ATTRS} /></td>
-      <td class="num" style="width:96px"><input data-f="value" type="number" step="0.01" value="${r.value ?? ''}" /></td>
+      <td class="num" style="width:96px"><input data-f="value" type="number" step="0.01" value="${esc(r.value ?? '')}" /></td>
       <td style="width:78px"><input data-f="unit" value="${esc(r.unit || '')}" /></td>
       ${classCell}
-      <td style="width:78px"><button class="pos-toggle ${on ? 'on' : 'off'}" data-toggle="${i}">${on ? t('s1.pos') : t('s1.neg')}</button></td>
+      <td style="width:78px"><button class="pos-toggle ${on ? 'on' : 'off'}" data-toggle="${i}">${posToggleLabel(st)}</button></td>
       <td style="width:40px;white-space:nowrap">${flagged ? `<button class="btn subtle sm" data-ok="${i}" title="${t('rv.ok_title')}">${t('rv.ok')}</button>` : ''}<button class="btn danger-ghost" data-del="${i}" title="${t('s1.del')}">🗑️</button></td>
     </tr>`;
   }).join('');
@@ -464,12 +474,14 @@ function renderReview() {
   // (MAST→SPT 로 바꿔도 이전 값·Class·판정이 그대로 남던 문제 수정)
   $('#testType').addEventListener('change', e => {
     const nt = e.target.value; S.ocr.test_type = nt;
-    const nu = defaultUnit(nt);
+    const nu = defaultUnit(nt); const sal = salineMm(S.ocr);
     S.ocr.results.forEach(r => {
-      if (!r.unit || r.unit === 'mm' || r.unit === 'kU/L' || r.unit === 'IU/mL') r.unit = nu;
+      // 빈 단위 칸은 수치 칸에 찍힌 농도 단위를 쓴다(서버 AllergenResult) — 기본 단위로 덮지 않는다(검증7 R6-1)
+      const eu = nt === 'SPT' ? r.unit : effectiveUnit(r);
+      r.unit = (!eu || eu === 'mm' || eu === 'kU/L' || eu === 'IU/mL') ? nu : eu;
       if (nt === 'SPT') { r.class_value = null; }               // SPT 는 Class 없음
       else if (r.value != null && r.value !== '') { r.class_value = valueToClass(r.value); }  // 수치→Class
-      r.interpretation = deriveInterp(r, nt);                    // 판정 재계산
+      r.interpretation = deriveInterp(r, nt, sal);                    // 판정 재계산
     });
     renderReview();
   });
@@ -483,37 +495,43 @@ function renderReview() {
     if (['value', 'class_value'].includes(f)) {
       const row = S.ocr.results[i];
       if (f === 'value') { row.value_text = null; row.value_raw = null; if (S.ocr.test_type === 'SPT') { row.size_text = null; row.mean_mm = v; } }
-      if ((row.review_flags || []).length) { row.review_flags = []; row.reviewed = true; tr.classList.remove('row-flag'); refreshReviewGate && refreshReviewGate(); }
+      // class 를 등급으로 읽을 수 없는 글자('±'·'abc')로 고친 행은 검토가 끝나지 않았다 — 표시를 남긴다(검증4 R4-5)
+      const unreadClass = f === 'class_value' && String(v ?? '').trim() !== '' && classPolarity(v) == null;
+      if (!unreadClass && (row.review_flags || []).length) { row.review_flags = []; row.reviewed = true; tr.classList.remove('row-flag'); refreshReviewGate && refreshReviewGate(); }
     }
     if (f === 'class_value') v = v === '' ? null : v;
     S.ocr.results[i][f] = v;
     if (AC_FIELDS.includes(f)) {
-      if (f === 'allergen_name') { S.ocr.results[i].category = null; UNKNOWN_NAMES.delete(S.ocr.results[i]); }   // 이름을 직접 고치면 이전 분류·'목록에 없는 이름' 안내는 더 이상 맞지 않을 수 있다
+      // 이름을 손으로 고치면 짝 이름·종류·'목록에 없는 이름' 안내는 더 이상 이 항원의 것이 아니다 — 비우고, 칸을 떠날 때 다시 묻는다(web/shared.js)
+      const other = clearPairedName(S.ocr.results[i], f); UNKNOWN_NAMES.delete(S.ocr.results[i]);
+      const oinp = tr.querySelector(`input[data-f="${other}"]`); if (oinp) oinp.value = '';
       acUpdate(e.target);
       refreshReviewSummary();   // 빈 행에 이름이 들어가면 양성 수에 잡힌다
     }
     // 수치 수정 → (MAST/UniCAP) Class 자동 계산 + 판정 재계산. Class 직접 수정 → 판정만 재계산.
-    if (['value', 'class_value', 'mean_mm'].includes(f)) {
+    // 단위 수정 → 판정 척도가 바뀐다(kU/L ↔ IU/L) — 행 표시·양성 수·다음 단계를 같이 다시 맞춘다(검증7 R6-3).
+    // 단위만 고친 행은 적힌 판정(결과지·버튼)을 지우지 않는다 — 서버도 같은 적힌 판정을 읽는다
+    if (['value', 'class_value', 'mean_mm', 'unit'].includes(f)) {
       const r = S.ocr.results[i];
-      if (f === 'value' && S.ocr.test_type !== 'SPT') {
+      // class 는 kU/L 기준 등급이다. 다른 척도 단위(IU/L·ng/mL 등) 행은 결과지가 찍은 class 를 그대로 둔다 —
+      // 그 수치로 등급을 지어내면 서버가 그 class 만 보고 양성으로 센다(relevance_service off_scale_unit)
+      if (f === 'value' && S.ocr.test_type !== 'SPT' && !offScaleUnit(effectiveUnit(r))) {
         r.class_value = (v == null) ? null : valueToClass(v);
         const cinp = tr.querySelector('input[data-f="class_value"]');
         if (cinp) cinp.value = r.class_value ?? '';               // Class 셀 즉시 반영
       }
-      const on = deriveInterp(r, S.ocr.test_type);
-      r.interpretation = on;
-      const tog = tr.querySelector('.pos-toggle');
-      if (tog) { const pos = on === 'Positive'; tog.textContent = pos ? t('s1.pos') : t('s1.neg'); tog.classList.toggle('on', pos); tog.classList.toggle('off', !pos); }
-      refreshReviewSummary();
+      if (f !== 'unit') r.interpretation = deriveInterp(r, S.ocr.test_type, salineMm(S.ocr));   // '++'·'Ⅲ'·'P' 도 읽는다. 읽을 수 없으면 'Unknown' — 음성으로 적지 않는다
+      refreshRowStates();   // 이 행과, 생리식염수 대조를 고쳤다면 다른 행의 양성/확인 필요 표시도 다시 맞춘다(web/shared.js)
+      refreshReviewSummary(); refreshReviewGate();
     }
   });
   $('#tbody').addEventListener('keydown', acKeydown);
   $('#tbody').addEventListener('blur', e => {
     // 제안 목록은 mousedown 을 막아 두었으므로(acListEl) 목록을 누를 때는 blur 가 오지 않는다 — 여기 오면 정말 칸을 떠난 것이다.
     if (e.target === AC.input) acClose();
-    if (e.target.dataset.f === 'allergen_name' && e.target.value.trim()) {
+    if (AC_FIELDS.includes(e.target.dataset.f) && e.target.value.trim()) {
       const tr = e.target.closest('tr');
-      lookupAllergenName(S.ocr.results[+tr.dataset.i], e.target.value.trim());   // 한글명 채우기·목록에 없는 이름 안내 → web/shared.js
+      lookupAllergenName(S.ocr.results[+tr.dataset.i], e.target.value.trim(), e.target.dataset.f);   // 짝 이름 채우기·목록에 없는 이름 안내 → web/shared.js
     }
   }, true);
   $('#tbody').addEventListener('click', e => {
@@ -521,8 +539,9 @@ function renderReview() {
     const ok = e.target.closest('[data-ok]');
     if (ok) { const r = S.ocr.results[+ok.dataset.ok]; r.review_flags = []; r.reviewed = true; renderReview(); return; }
     if (del) { S.ocr.results.splice(+del.dataset.del, 1); renderReview(); }
-    if (tog) { const i = +tog.dataset.toggle; const on = isPositive(S.ocr.results[i], S.ocr.test_type);
-      S.ocr.results[i].interpretation = on ? 'Negative' : 'Positive'; renderReview(); }
+    if (tog) { const i = +tog.dataset.toggle;   // '확인 필요'(대조·단위 보정)는 양성으로 바꿀 수 없어 음성으로 확정한다(web/shared.js toggledInterp)
+      // 크기를 못 읽은 SPT 행도 누를 수 있다 — 결과지가 양성으로 보고한 등급은 양성으로 정한다. 음성은 서버가 판정하지 않아 막힌 채 남는다(검증6 R6-2)
+      S.ocr.results[i].interpretation = toggledInterp(S.ocr.results[i], S.ocr.test_type, salineMm(S.ocr)); renderReview(); }
   });
   // 새 항목은 수치 0(미측정)로 추가되므로 '수치 0 항목' 탭으로 전환해 보여준다.
   $('#btnAdd').addEventListener('click', () => { REVIEW_TAB = 'zero'; addRow(); renderReview(); setTimeout(() => { const inp = view().querySelector('tbody tr:last-child input'); inp && inp.focus(); }, 0); });
@@ -531,6 +550,7 @@ function renderReview() {
   }));
   const rvc = $('#rvConfirm');
   if (rvc) rvc.addEventListener('change', () => { S.ocrConfirmed = rvc.checked; refreshReviewGate(); });
+  bindReviewAcks();   // 되풀이·끊김 표시의 따로 확인(web/shared.js)
   refreshReviewGate();
   $('#back').addEventListener('click', () => goto(0));
   $('#next').addEventListener('click', () => { S.ocr.results = S.ocr.results.filter(r => !rowBlank(r)); goto(2); });
@@ -556,7 +576,8 @@ const SCREEN_CAT_LABEL = (c) => t(`scat.${c}`);
 const SCREEN_HINTS = (c) => { const k = `shint.${c}`; const v = t(k); return v === k ? '' : v; };
 function screeningContext() {
   const tt = S.ocr.test_type;
-  const pos = (S.ocr.results || []).filter(r => isPositive(r, tt) && !isControl(r));
+  const sal = salineMm(S.ocr);
+  const pos = (S.ocr.results || []).filter(r => isPositive(r, tt, sal) && !isControl(r));
   const cats = {};
   pos.forEach(r => { const c = guessCategory(r.allergen_name, r.korean_name); (cats[c] = cats[c] || []).push(r.korean_name || r.allergen_name); });
   return { pos, cats };
@@ -743,10 +764,10 @@ async function submitScreening() {
   const btn = $('#next'); btn.disabled = true; btn.innerHTML = `<span class="spinner"></span> ${t('s2.preparing')}`;
   try {
     const lang = I18N.getLang();
+    const seq = PATIENT_SEQ, key = panelKey(S.ocr);   // 요청할 때의 환자·양성 목록
     const res = await API.post('/api/questionnaire', { ocr: S.ocr, screening: sc, lang });
-    S.questionnaire = res.questionnaire; S.assessments = res.assessments;
-    S.qLang = lang; S.qState = I18N.questionnaireState(lang, res);   // 문항이 실제로 번역됐는지 — 번역 안내문을 고른다
-    S.answers = Object.assign({}, res.questionnaire.answer_prefill || {});
+    if (seq !== PATIENT_SEQ) return;                   // 기다리는 사이 새 환자를 시작했다 — 이 문진은 그 환자의 것이 아니다
+    setQuestionnaire(res, lang, key);                  // 문진·답(미리 채운 것)·번역 상태·panel_key — 이전 판정은 버린다(web/shared.js)
     goto(3);
   } catch (e) { toast(I18N.errText(e) || t('s2.q_fail') + e.message); btn.disabled = false; btn.textContent = t('c.s2.btn_next'); }
 }
@@ -755,15 +776,10 @@ async function submitScreening() {
    STEP 3 — 적응형 감별 문진
    ========================================================================= */
 // reveal 조건 평가: {any_of:[...]} | {question, equals} | {question, any:[...]} | {question, includes_any:[...]}
-function condMet(cond) {
-  if (!cond) return true;
-  if (cond.any_of) return cond.any_of.some(condMet);
-  const a = S.answers[cond.question];
-  if (cond.equals !== undefined) return a === cond.equals;
-  if (cond.any) return cond.any.includes(a);
-  if (cond.includes_any) return Array.isArray(a) && a.some(x => cond.includes_any.includes(x));
-  return true;
-}
+// 보이기는 숨은 답을 뺀 사본으로 정한다(web/shared.js shownAnswers) — 숨은 답이 그 아래 문항을 열지 않게(연쇄).
+// S.answers 의 숨은 답은 고칠 때·보낼 때 dropHiddenAnswers 로 지운다 — 서버가 미해결 위험으로 남길 심한 반응 근거만 남긴다(검증5).
+// 남긴 답은 선택 표시도 그대로 둬 다시 열면 고른 채로 보인다. 지운 답은 표시도 끈다(다시 열리면 빈 문항)
+function condMet(cond) { return condMetIn(cond, shownAnswers(S.questionnaire, S.answers)); }
 function renderQuestionnaire() {
   const q = S.questionnaire; const idx = q.allergen_index;
   const qById = {}; q.sections.forEach(sec => sec.questions.forEach(qq => { qById[qq.id] = qq; }));
@@ -795,6 +811,14 @@ function renderQuestionnaire() {
       ${applyTags(qq.applies_to)}
       ${control}</div>`;
   };
+  // 숨은 문항의 답을 지우고(web/shared.js dropHiddenAnswers) 지운 문항의 선택 표시를 끈다 — 화면을 다시 그리지 않아 표시가 남았다
+  const dropHidden = () => {
+    const gone = new Set(dropHiddenAnswers(q, S.answers, S.qRetained)); if (!gone.size) return;
+    view().querySelectorAll('.q-block[data-qid]').forEach(b => {
+      if (!gone.has(b.dataset.qid)) return;
+      b.querySelectorAll('.sel').forEach(c => { c.classList.remove('sel'); c.setAttribute(c.classList.contains('chip-opt') ? 'aria-pressed' : 'aria-checked', 'false'); });
+    });
+  };
   const applyReveals = () => view().querySelectorAll('[data-reveal]').forEach(b => {
     let c; try { c = JSON.parse(b.dataset.reveal); } catch (_) { return; }
     b.classList.toggle('hidden', !condMet(c));
@@ -807,11 +831,12 @@ function renderQuestionnaire() {
   const refreshFoodGeneralOptions = () => {
     const block = view().querySelector(`[data-multi="${FOOD_GENERAL_ID}"]`);
     if (!block) return;
-    const judged = new Set();
+    const judged = new Set(), shown = shownAnswers(q, S.answers);   // 숨은 교차반응 답은 '이미 답한 음식'이 아니다
     for (const sec of q.sections) {
       for (const qq of sec.questions) {
-        if (qq.type === 'multi' && qq.id.startsWith(CROSSREACT_PREFIX)) {
-          const ans = S.answers[qq.id];
+        // 숨은 채 남겼다가 다시 열린 답(S.qRetained)도 아니다 — 환자가 그 문항을 고치기 전에는 새로 답한 것이 아니다(검증6 R5-3)
+        if (qq.type === 'multi' && qq.id.startsWith(CROSSREACT_PREFIX) && !S.qRetained[qq.id]) {
+          const ans = shown[qq.id];
           if (ans && ans.length) qq.options.forEach(o => { if (o.value !== 'none') judged.add(o.value); });
         }
       }
@@ -852,17 +877,17 @@ function renderQuestionnaire() {
 
   view().querySelectorAll('[data-single]').forEach(g => g.addEventListener('click', e => {
     const b = e.target.closest('.choice'); if (!b) return;
-    S.answers[g.dataset.single] = b.dataset.v;
+    S.answers[g.dataset.single] = b.dataset.v; delete S.qRetained[g.dataset.single];   // 환자가 고친 답 — 남김 표시를 지운다
     g.querySelectorAll('.choice').forEach(c => { c.classList.toggle('sel', c === b); c.setAttribute('aria-checked', c === b); });
-    applyReveals(); refreshFoodGeneralOptions();
+    dropHidden(); applyReveals(); refreshFoodGeneralOptions();
   }));
   view().querySelectorAll('[data-multi]').forEach(g => g.addEventListener('click', e => {
     const b = e.target.closest('.chip-opt'); if (!b) return;
     const id = g.dataset.multi, v = b.dataset.v;
     const arr = toggleMulti((qById[id] || {}).options, S.answers[id], v);   // 단독 선택지('해당 없음')는 다른 선택을 지운다 → web/shared.js
-    S.answers[id] = arr;
+    S.answers[id] = arr; delete S.qRetained[id];   // 환자가 고친 답 — 남김 표시를 지운다
     g.querySelectorAll('.chip-opt').forEach(c => { const on = arr.includes(c.dataset.v); c.classList.toggle('sel', on); c.setAttribute('aria-pressed', on); });
-    applyReveals(); refreshFoodGeneralOptions();
+    dropHidden(); applyReveals(); refreshFoodGeneralOptions();
   }));
   refreshFoodGeneralOptions();
   $('#back').addEventListener('click', () => goto(2));
@@ -870,15 +895,23 @@ function renderQuestionnaire() {
 }
 async function submitClassify() {
   const btn = $('#next'); btn.disabled = true; btn.innerHTML = `<span class="spinner"></span> ${t('c.s3.analyzing')}`;
+  dropHiddenAnswers(S.questionnaire, S.answers, S.qRetained);   // 숨은 답은 싣지 않는다 — 심한 반응 근거만 남겨 서버가 미해결 위험으로 적는다(입력 키보다 먼저)
+  const seq = PATIENT_SEQ, key = inputKey();          // 요청할 때의 환자·입력
   try {
     const lang = I18N.getLang();
-    const out = await API.post('/api/classify', { ocr: S.ocr, screening: S.screening, answers: S.answers, ui: UI_NAME, lang, session_id: S.sessionId || undefined });
+    // panel_key: 이 답을 만든 문진의 양성 목록 — 서버가 지금 결과와 다르면 409 panel_changed 로 거절한다
+    const out = await API.post('/api/classify', { ocr: S.ocr, screening: S.screening, answers: S.answers, ui: UI_NAME, lang, session_id: S.sessionId || undefined, panel_key: S.qPanel || undefined });
+    if (seq !== PATIENT_SEQ || key !== inputKey()) { btn.disabled = false; btn.textContent = t('c.s3.btn_next'); return; }   // 기다리는 사이 환자·입력이 바뀌었다 — 이 판정은 버린다
     out.lang = out.lang || lang; normalizeResult(out);
-    S.classify = out; S.outputs = { [out.lang]: out };
+    S.classify = out; S.classifyKey = key; S.outputs = { [out.lang]: out }; S.fhir = null;
     S.sessionId = out.session_id || S.sessionId;   // 같은 결과지의 재판정은 같은 세션에 덮어쓴다
     syncResultLang();   // 판정을 기다리는 사이 언어를 바꿨다면 그 언어의 저장분을 이어서 받는다
     goto(4);
-  } catch (e) { toast(I18N.errText(e) || t('s3.classify_fail') + e.message); btn.disabled = false; btn.textContent = t('c.s3.btn_next'); }
+  } catch (e) {
+    btn.disabled = false; btn.textContent = t('c.s3.btn_next');
+    if (seq !== PATIENT_SEQ || panelConflict(e)) return;   // 새 환자를 시작했거나, 409(패널 바뀜 → 문진 다시 받기 / 더 새 판정이 이김)
+    toast(I18N.errText(e) || t('s3.classify_fail') + e.message);
+  }
 }
 
 /* =========================================================================
@@ -919,8 +952,7 @@ function renderResults() {
   view().querySelectorAll('.result-tabs button').forEach(b => b.addEventListener('click', () => { RESULT_TAB = b.dataset.tab; renderResults(); }));
   $('#back').addEventListener('click', () => goto(3));
   bindLangRetry();
-  $('#restart').addEventListener('click', () => { S.ocr = null; S.screening = null; S.questionnaire = null; S.answers = {}; S.classify = null; S.maxReached = 0; resetSession();
-    RESULT_TAB = 'allergens'; S.chat = { messages: [], suggestions: null, busy: false, hasKey: null }; goto(0); });
+  $('#restart').addEventListener('click', () => { resetPatient(null); goto(0); });   // 업로드·데모·직접 입력과 같은 초기화(web/shared.js)
   renderResultTab();
   renderMailPanel();
 }
@@ -987,7 +1019,10 @@ function cardForAllergen(a) {
   const hasOas = (a.oas_foods && a.oas_foods.length);
   const kb = [];
   if (a.season_label_ko) kb.push([t('dex.season'), esc(a.season_label_ko)]);
-  if (hasOas) kb.push([t('dex.oas_foods'), esc(a.oas_foods.join(', ')) + t('dex.oas_note')]);
+  // 생것 주의는 OAS 음식이 있으면 늘 붙인다 — 반응 이력이 가장 나쁜 환자에게서 빠지면 안 된다.
+  // '대개 익히면 완화' 는 서버가 이 음식들에 입·목 국소 반응만 보고됐다고 한 때(oas_cooking_ok === true)만 붙인다.
+  // 중증·전신 반응 보고가 있거나 범위를 모르면(예전 세션은 값이 없다) 익혀 먹어도 된다는 뜻으로 읽힐 수 있어 붙이지 않는다.
+  if (hasOas) kb.push([t('dex.oas_foods'), esc(a.oas_foods.join(', ')) + t('dex.oas_raw_caution') + (a.oas_cooking_ok === true ? t('dex.oas_cooked_milder') : '')]);
   if (a.crossreact_confirmed && a.crossreact_confirmed.length) kb.push([t('dex.crossreact_confirmed'), esc(a.crossreact_confirmed.join(', '))]);
   if (a.biology_ko) kb.push([t('dex.biology'), esc(a.biology_ko)]);
   if (a.exposure_environment_ko) kb.push([t('dex.exposure'), esc(a.exposure_environment_ko)]);
@@ -1006,7 +1041,7 @@ function cardForAllergen(a) {
       <span class="emoji">${CAT_EMOJI[a.category] || '•'}</span>
       <div class="ac-title">
         <div class="nm">${esc(a.korean_name || a.allergen_name)}</div>
-        <div class="meta">${catLabel(a.category)} · ${a.test_value ?? '-'}${a.test_unit ? ' ' + esc(a.test_unit) : ''}${a.class_value != null ? ` · class ${esc(a.class_value)}` : ''}${a.strength && !control ? ` · ${t('dex.strength', { s: t(`strength.${a.strength}`) })}` : ''}${control ? '' : sev}${srcTag}</div>
+        <div class="meta">${catLabel(a.category)} · ${esc(a.test_value ?? '-')}${a.test_unit ? ' ' + esc(a.test_unit) : ''}${a.class_value != null ? ` · class ${esc(a.class_value)}` : ''}${a.strength && !control ? ` · ${t('dex.strength', { s: t(`strength.${a.strength}`) })}` : ''}${control ? '' : sev}${srcTag}</div>
       </div>
       ${control ? '' : oasBadge}
       ${control ? `<span class="rel-badge not_assessed">${t('verdict.control.stamp')}</span>` : `<span class="rel-badge ${esc(a.relevance)}">${t(`c.rel.${a.verdict === 'clinician_review' ? a.verdict : a.relevance}`)}</span>`}
@@ -1039,8 +1074,11 @@ function fhirRenderPreview() {
     <span class="chip-opt sel" style="cursor:default">Condition ${((f.screening_bundle || {}).entry || []).filter(e => e.resource.resourceType === 'Condition').length}</span></div>`;
 }
 async function loadFhir() {
+  const seq = PATIENT_SEQ, key = inputKey();
   try {
-    const f = await API.post('/api/fhir', { ocr: S.ocr, screening: S.screening, answers: S.answers });
+    // panel_key: 답(agnN)이 가리키는 항원 목록 — 서버가 지금 결과의 목록과 다르면 409 panel_changed 로 번들을 만들지 않는다
+    const f = await API.post('/api/fhir', { ocr: S.ocr, screening: S.screening, answers: S.answers, panel_key: S.qPanel || undefined });
+    if (seq !== PATIENT_SEQ || key !== inputKey()) return;   // 기다리는 사이 환자·입력이 바뀌었다 — 이 번들을 그 환자 이름으로 내려받게 두지 않는다
     S.fhir = f;
     fhirRenderPreview();
     $('#vAllergy').addEventListener('click', () => { FHIR_VIEW = 'allergy'; renderResultTab(); });
@@ -1050,7 +1088,11 @@ async function loadFhir() {
     $('#dlAllergy').addEventListener('click', () => download(`${(S.ocr.patient.name || 'patient')}_allergyintolerance.json`, JSON.stringify(f.allergy_intolerance_bundle, null, 2)));
     // 문진(기저 질환·증상) — 문진을 건너뛰면 서버가 번들을 만들지 않는다
     $('#dlScreening')?.addEventListener('click', () => download(`${(S.ocr.patient.name || 'patient')}_screening.json`, JSON.stringify(f.screening_bundle || { resourceType: 'Bundle', type: 'collection', entry: [] }, null, 2)));
-  } catch (e) { const el = $('#fhirPreview'); if (el) el.textContent = I18N.errText(e) || t('s4.fhir_fail') + e.message; }
+  } catch (e) {
+    // 기다리는 사이 환자·입력이 바뀌었으면 옛 요청의 오류는 알리지 않는다. 409 panel_changed 면 문진을 다시 받는다
+    if (seq !== PATIENT_SEQ || key !== inputKey() || panelConflict(e)) return;
+    const el = $('#fhirPreview'); if (el) el.textContent = I18N.errText(e) || t('s4.fhir_fail') + e.message;
+  }
 }
 
 /* ---------------- theme ---------------- */

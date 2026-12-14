@@ -167,7 +167,8 @@ CATEGORY_DEFAULTS: Dict[str, Dict[str, Any]] = {
             "벌집 근처에 가지 않기, 벌이 다가오면 팔을 휘두르지 말고 천천히 자리 피하기",
             "야외에서는 긴 옷을 입고 향이 강한 향수·화장품 피하기",
             "야외에서 단 음료·음식은 뚜껑을 덮어 두기",
-            "쏘인 뒤 온몸 두드러기·숨참·어지럼이 오면 바로 119에 연락하기",
+            # 응급번호는 거주국에 맞춰 get_backdata 가 채운다(미국 거주자에게 119 를 알려주지 않게)
+            "쏘인 뒤 온몸 두드러기·숨참·어지럼이 오면 바로 {emergency_number}에 연락하기",
         ],
         "relevance_probes_ko": [
             "벌에 쏘인 적이 있나요? 쏘였을 때 쏘인 자리만 부었나요, 온몸에 반응이 있었나요?",
@@ -232,6 +233,31 @@ def normalize_category(raw: Optional[str]) -> str:
         return "other"
     key = str(raw).strip().lower().replace(" ", "_")
     return CATEGORY_ALIASES.get(key, key if key in CATEGORY_DEFAULTS else "other")
+
+
+EMERGENCY_PLACEHOLDER = "{emergency_number}"
+
+
+def fill_emergency_number(kb: Dict[str, Any], screening: Any = None) -> Dict[str, Any]:
+    """지식 dict 의 문장(문자열·문자열 목록)에 든 {emergency_number} 를 거주국 응급번호로 채운 사본.
+    캐시된 지식 객체는 프로세스가 공유하므로 바꾸지 않고, 바뀌는 칸만 새 값으로 갈아 끼운다.
+    예전에는 벌독 안내가 '바로 119에 연락하기'로 고정돼, 미국 거주자가 911 안내 옆에서 119 를 읽었다(2026-12-12)."""
+    if not isinstance(kb, dict):
+        return kb
+    changed: Dict[str, Any] = {}
+    for k, v in kb.items():
+        if isinstance(v, str) and EMERGENCY_PLACEHOLDER in v:
+            changed[k] = v
+        elif isinstance(v, list) and any(isinstance(t, str) and EMERGENCY_PLACEHOLDER in t for t in v):
+            changed[k] = v
+    if not changed:
+        return kb
+    from services.care_guidance_service import _fill_emergency
+    out = dict(kb)
+    for k, v in changed.items():
+        out[k] = (_fill_emergency(v, screening) if isinstance(v, str)
+                  else [_fill_emergency(t, screening) if isinstance(t, str) else t for t in v])
+    return out
 
 
 def _norm(text: str) -> str:
@@ -392,10 +418,23 @@ class KnowledgeService:
         name: str,
         category: Optional[str] = None,
         korean_name: Optional[str] = None,
+        screening: Any = None,
     ) -> Dict[str, Any]:
         """알레르겐 backdata 반환. 지식베이스 → 외부검색 → 기본값 순으로 보강한다.
         항상 표준 스키마의 dict 를 반환하며 'source' 필드로 출처를 표시한다.
+        screening: 문장의 {emergency_number} 를 거주국 응급번호로 채운다. 없거나 거주국을 모르면
+        '현지 응급번호 (한국 119, 미국 911)'(care_guidance.emergency_number_ko). 채우지 않은 자리표시가
+        화면·리포트·API 로 나가지 않도록 모든 호출이 여기서 채운 문장을 받는다.
         """
+        return fill_emergency_number(self._backdata(name, category, korean_name), screening)
+
+    def _backdata(
+        self,
+        name: str,
+        category: Optional[str] = None,
+        korean_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """get_backdata 의 조회 본체 — 응급번호 자리표시({emergency_number})가 남은 템플릿 문장을 돌려준다."""
         # 조회 순서가 중요하다.
         #   1) 개별 지식 **정확 일치**  2) 템플릿 지식 **정확 일치**  3) 개별 지식 부분/퍼지  4) 기본값
         # 2 와 3 의 순서를 바꾸면 퍼지 매칭이 엉뚱한 항원을 집어온다. 실제로 '굴'(Oyster)이

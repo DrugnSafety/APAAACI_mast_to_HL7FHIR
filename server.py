@@ -17,6 +17,7 @@ import logging
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -34,7 +35,7 @@ from models.schemas import (
 )
 from services.knowledge_service import get_knowledge_service, normalize_category
 from services.relevance_service import get_relevance_service, RelevanceService
-from services.questionnaire_service import get_questionnaire_engine
+from services.questionnaire_service import food_scope_from_assessments, get_questionnaire_engine
 from services.screening_service import get_screening_service, normalize_lang
 from services.report_service import get_report_service
 from services.cardnews_service import get_cardnews_service
@@ -88,10 +89,11 @@ def recover_interrupted_work() -> Dict[str, int]:
 
 
 def purge_expired_sessions() -> int:
-    """SESSION_RETENTION_DAYS 가 지난 세션을 지운다(0 이면 아무것도 지우지 않는다)."""
+    """SESSION_RETENTION_DAYS 가 지난 세션을 지운다(0 이면 세션은 지우지 않는다).
+    세션이 없는 언어별 산출물(지운 세션의 리포트)은 보존 기간 설정과 상관없이 지운다."""
     days = settings.session_retention_days
     store = get_store()
-    if days <= 0 or store is None:
+    if store is None:
         return 0
     n = store.purge_older_than(days)
     if n:
@@ -370,6 +372,10 @@ class ClassifyRequest(BaseModel):
     # email 을 주면 그 사용자의 세션으로 묶는다(없으면 익명 세션).
     session_id: Optional[str] = None
     email: Optional[str] = None
+    # 답(agn0, agn1 …)을 받은 문진의 항원 목록 표식 — /api/questionnaire 응답의 panel_key 를 그대로 돌려준다.
+    # 주면 지금 검사결과로 다시 만든 목록과 맞는지 확인하고, 다르면 409 panel_changed(판정하지 않는다).
+    # 없으면 확인하지 않는다(예전 클라이언트).
+    panel_key: Optional[str] = Field(default=None, max_length=128)
 
 
 # ============================================================
@@ -471,13 +477,39 @@ def _controls_public(result, lang: Optional[str]) -> Dict[str, Any]:
             "control_check": _localize(dict(check), lang, {"line_ko", "label_ko"}) if check else None}
 
 
-def _assessment_public(a) -> Dict[str, Any]:
+def _season_label_public(a, abroad) -> str:
+    """도감 카드의 시기 라벨. 한국 밖 거주자의 꽃가루는 한국 시기(예: 잡초 8~10월)를 쓰지 않는다 —
+    거주 지역 달력이 있으면 그 시기, 없으면 비운다(문진·판정과 같은 달력: QuestionnaireEngine._regional_pollen_season)."""
+    kb = a.kb or {}
+    label = kb.get("season_label_ko", "")
+    category = normalize_category(a.category or kb.get("category"))      # 문진 엔진과 같은 분류
+    if abroad is None or category not in ("pollen_tree", "pollen_grass", "pollen_weed"):
+        return label
+    regional = get_questionnaire_engine()._regional_pollen_season(category, abroad)
+    if not regional:
+        return ""
+    return regional.get("label_ko") or "·".join(f"{m}월" for m in regional["months"])
+
+
+def _oas_cooking_ok(a, food_reports) -> bool:
+    """도감 카드에 '대개 익히면 완화'를 붙여도 되는가 — 이 항원의 구강알레르기 음식(oas_foods)이 모두 입·목 국소
+    반응만 보고됐을 때만 True. 같은 음식에 중증·전신·아나필락시스 보고가 하나라도 있거나(다른 항원·음식 항원 자체의
+    판정 포함) 반응 범위를 모르면 False. 리포트·카드뉴스와 같은 규칙(questionnaire_service.oral_only)이다."""
+    from services.questionnaire_service import food_reports_lookup, oral_only
+    foods = a.oas_foods or []
+    return bool(foods) and all(oral_only(food_reports_lookup(food_reports or {}, f)) for f in foods)
+
+
+def _assessment_public(a, abroad=None, food_reports=None) -> Dict[str, Any]:
     """assessment 를 프론트로 보낼 안전한 dict 로 축약.
 
     relevance : 기존 소비자가 아는 세 값(+not_assessed)만 나간다. 약물 항원은 'indeterminate' 로 나간다 —
                 'clinically_relevant'(진범 확정)도 'sensitized_only'(무혐의)도 아니다.
     verdict   : 판정 그대로. 약물 항원은 'clinician_review'(verdict_label_ko '진료 확인 필요'), 나머지는
-                relevance 와 같다. 새 화면은 verdict 를 읽는다."""
+                relevance 와 같다. 새 화면은 verdict 를 읽는다.
+    abroad    : QuestionnaireEngine._abroad(screening) — 한국 밖 거주지(국가, 지역). 꽃가루 시기 라벨에 쓴다.
+    food_reports: questionnaire_service.food_scope_from_assessments(전체 assessments) — 요청마다 한 번 만든다.
+                oas_cooking_ok(익히면 완화 문구를 붙여도 되는가)에 쓴다. 없으면 False."""
     kb = a.kb or {}
     verdict = a.relevance.value if a.relevance else "not_assessed"
     return {
@@ -493,9 +525,10 @@ def _assessment_public(a) -> Dict[str, Any]:
         "verdict_label_ko": _verdict_label_ko(verdict),
         "rationale_ko": a.rationale_ko,
         "oas_foods": a.oas_foods or [],
+        "oas_cooking_ok": _oas_cooking_ok(a, food_reports),
         "crossreact_confirmed": getattr(a, "crossreact_confirmed", []) or [],
         "crossreact_risk": getattr(a, "crossreact_risk", []) or [],
-        "season_label_ko": kb.get("season_label_ko", ""),
+        "season_label_ko": _season_label_public(a, abroad),
         "biology_ko": kb.get("biology_ko", ""),
         "exposure_environment_ko": kb.get("exposure_environment_ko", ""),
         "avoidance_control_ko": kb.get("avoidance_control_ko", []),
@@ -690,8 +723,10 @@ def questionnaire(req: AssessRequest):
     result = rs.build_assessments(req.ocr, req.screening)
     engine = get_questionnaire_engine()
     q = engine.build(result, req.screening)
+    abroad = engine._abroad(req.screening)
+    food_reports = food_scope_from_assessments(result.assessments)
     out = {
-        "assessments": [_assessment_public(a) for a in result.assessments],
+        "assessments": [_assessment_public(a, abroad, food_reports) for a in result.assessments],
         "questionnaire": q,
         "positive_count": len(result.assessments),
     }
@@ -699,6 +734,8 @@ def questionnaire(req: AssessRequest):
         out = _localize(out, req.lang, ASSESSMENT_TEXT_KEYS | QUESTION_TEXT_KEYS)
         out.update(_controls_public(result, req.lang))
     out["translation"] = _translation_counts(scope)
+    # 답(agnN)을 보낼 때 함께 돌려줄 항원 목록 표식 — 문진을 만든 바로 그 assessments 로 계산한다
+    out["panel_key"] = _panel_key(req.ocr.test_type, result.assessments)
     return out
 
 
@@ -712,6 +749,39 @@ def _generate_outputs(req: ClassifyRequest, lang: str) -> Dict[str, Any]:
         out = _generate_outputs_in_scope(req, lang)
     out["translation"] = _translation_counts(scope)
     return out
+
+
+def _panel_key(test_type, assessments) -> str:
+    """문진 답이 가리키는 항원 목록의 표식(sha256 hex).
+
+    항원별 문항의 답은 자리 번호(agn0, agn1 …)로 항원을 가리킨다. 목록이 바뀌면(예: 생리식염수 대조 보정으로
+    땅콩 3 mm 가 빠지면) 같은 번호가 다른 항원을 가리켜, 땅콩 아나필락시스 답이 달걀에 붙는다.
+    그래서 문진을 만든 그 assessments 의 순서 그대로 [검사 종류, [[agnN, 항원명, 한글명], …]] 를 정규 JSON 으로
+    만들어 해시한다. 문진을 돌려주는 응답과 답을 받는 요청이 모두 이 함수 하나로 계산한다."""
+    from services.questionnaire_service import _key
+    panel = [getattr(test_type, "value", test_type),
+             [[_key(i), a.allergen_name, a.korean_name] for i, a in enumerate(assessments)]]
+    canonical = json.dumps(panel, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _panel_changed(req: ClassifyRequest) -> Optional[str]:
+    """요청의 panel_key 가 지금 검사결과로 다시 만든 항원 목록과 다르면 지금 목록의 표식, 같거나 없으면 None."""
+    if req.panel_key is None:
+        return None
+    result = get_relevance_service().build_assessments(req.ocr, req.screening)
+    current = _panel_key(req.ocr.test_type, result.assessments)
+    return current if req.panel_key != current else None
+
+
+def _require_same_panel(req: ClassifyRequest) -> None:
+    """요청이 panel_key 를 실어 왔으면 지금 검사결과로 다시 만든 항원 목록과 같은지 확인한다.
+    다르면 409 panel_changed — 답이 엉뚱한 항원에 붙은 판정을 만들지 않는다. 응답의 panel_key 는 지금 목록의 표식이다."""
+    current = _panel_changed(req)
+    if current is not None:
+        raise HTTPException(status_code=409, detail={
+            "code": "panel_changed", "panel_key": current,
+            "message": "검사결과의 항원 목록이 문진을 만들 때와 달라졌습니다. 문진을 다시 받아 답해 주세요."})
 
 
 def _classified(req: ClassifyRequest):
@@ -759,8 +829,10 @@ def _generate_outputs_in_scope(req: ClassifyRequest, lang: str) -> Dict[str, Any
         from services.translation_service import get_translation_service
         cardnews_html = get_translation_service().translate_html(cardnews_html, lang)
 
+    abroad = get_questionnaire_engine()._abroad(req.screening)
+    food_reports = food_scope_from_assessments(result.assessments)      # 요청마다 한 번(항원마다 다시 만들지 않는다)
     out = {
-        "assessments": [_assessment_public(a) for a in result.assessments],
+        "assessments": [_assessment_public(a, abroad, food_reports) for a in result.assessments],
         "summary": RelevanceService.summarize(result),
         "report_markdown": report_md,
         "report_html": report_html,
@@ -810,37 +882,52 @@ def _localized_state(out: Dict[str, Any], lang: str, backend: str) -> tuple:
     return "failed", f"untranslated:{missing}" if missing else "translation_error"
 
 
-def _store_localized(store, session_id: str, lang: str, out: Dict[str, Any], backend: str) -> str:
-    """내용은 ready 일 때만 저장한다. 상태를 돌려준다."""
+def _store_localized(store, session_id: str, lang: str, out: Dict[str, Any], backend: str,
+                     revision: str) -> str:
+    """내용은 ready 일 때만 저장한다. 상태를 돌려준다.
+
+    revision 은 out 을 만든 판정의 차수다. 그사이 같은 세션을 다시 판정했거나 세션을 지웠으면 저장하지
+    않고 "superseded" 를 돌려준다(옛 입력의 리포트가 고친 결과를 덮어쓰지 않게)."""
     status, error = _localized_state(out, lang, backend)
-    store.save_localized(session_id, lang, status, out if status == "ready" else None, error)
+    if not store.save_localized(session_id, lang, status, out if status == "ready" else None, error,
+                                revision=revision):
+        return "superseded"
     return status
 
 
-def _run_i18n_job(session_id: str, req: ClassifyRequest, langs: List[str], backend: str) -> None:
-    """요청 언어 외 나머지 언어 산출물을 만든다. 응답을 보낸 뒤 돌며, 실패해도 상태만 남긴다."""
+def _run_i18n_job(session_id: str, req: ClassifyRequest, langs: List[str], backend: str, revision: str) -> None:
+    """요청 언어 외 나머지 언어 산출물을 만든다. 응답을 보낸 뒤 돌며, 실패해도 상태만 남긴다.
+
+    revision(이 작업을 시작한 판정의 차수)이 세션의 현재 차수가 아니면 — 환자가 결과를 고쳐 다시 판정했거나
+    세션이 지워졌으면 — 아무것도 쓰지 않고 멈춘다. 남은 언어를 만드느라 LLM 을 더 쓰지도 않는다."""
     from services import llm_backend
     store = get_store()
     if store is None:
         return
     for lang in langs:
         try:
-            store.save_localized(session_id, lang, "running")
+            if not store.save_localized(session_id, lang, "running", revision=revision):
+                logger.info("언어별 산출물 중단(판정이 바뀌었거나 세션이 지워짐): session#%s",
+                            session_tag(session_id))
+                return
             with llm_backend.use(backend):
                 out = _generate_outputs(req, lang)
-            status = _store_localized(store, session_id, lang, out, backend)
+            status = _store_localized(store, session_id, lang, out, backend, revision)
             logger.info("언어별 산출물 %s: session#%s lang=%s", status, session_tag(session_id), lang)
+            if status == "superseded":
+                return
         except Exception as e:  # noqa: BLE001
             logger.warning("언어별 산출물 실패: session#%s lang=%s (%s)", session_tag(session_id), lang,
                            type(e).__name__)
             try:
-                store.save_localized(session_id, lang, "failed", None, type(e).__name__)
+                store.save_localized(session_id, lang, "failed", None, type(e).__name__, revision=revision)
             except Exception:  # noqa: BLE001
                 pass
 
 
-def _i18n_status(store, session_id: str) -> Dict[str, Dict[str, Any]]:
-    st = store.localized_status(session_id)
+def _i18n_status(store, session_id: str, revision: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """언어별 상태. revision 을 주면 그 판정 차수의 상태(없으면 세션의 현재 차수)."""
+    st = store.localized_status(session_id, revision)
     return {lang: st.get(lang, {"status": "missing", "error": None, "updated_at": None}) for lang in LANGS}
 
 
@@ -854,8 +941,9 @@ def _retry_i18n(session_id: str) -> Dict[str, Any]:
     data = session["input"]
     req = ClassifyRequest(ocr=data["ocr"], screening=data.get("screening"),
                           answers=data.get("answers") or {}, ui=data.get("ui") or "quest")
-    todo = [lang for lang, v in _i18n_status(store, session_id).items() if v["status"] != "ready"]
-    _run_i18n_job(session_id, req, todo, llm_backend.active())
+    todo = [lang for lang, v in _i18n_status(store, session_id, session["revision"]).items()
+            if v["status"] != "ready"]
+    _run_i18n_job(session_id, req, todo, llm_backend.active(), session["revision"])
     return {"session_id": session_id, "retried": todo, "langs": _i18n_status(store, session_id)}
 
 
@@ -871,34 +959,71 @@ def classify(req: ClassifyRequest, background_tasks: BackgroundTasks):
     저장이나 번역이 실패해도 이 응답은 실패하지 않는다.
 
     lang 은 /api/health 와 같은 규칙으로 정규화한다('en-US' → 'en'). 응답의 lang 이 실제로 쓴 언어다.
-    요청 언어의 번역이 다 되지 않았으면 응답의 i18n[lang] 이 ready 가 아니다(skipped/failed)."""
+    요청 언어의 번역이 다 되지 않았으면 응답의 i18n[lang] 이 ready 가 아니다(skipped/failed).
+
+    오류: 409 panel_changed(panel_key 가 지금 항원 목록과 다름 — detail.panel_key 가 지금 표식) ·
+    409 superseded(이 요청보다 나중에 도착한 같은 세션의 판정이 이미 저장함 — 이 요청의 결과는 저장하지도
+    돌려주지도 않는다) · 503 store_unavailable(다시 판정하는 세션의 도착 순번을 받지 못함 — 저장하지 않는다)"""
     lang = stored_lang = normalize_lang(req.lang)
+    # 도착 순번은 어떤 검증보다 먼저 받는다. 예전에는 항원 목록 확인 뒤에 받아, 먼저 도착한 판정(땅콩 양성)이
+    # 확인에서 멈춘 사이 고친 판정이 저장하면, 옛 판정이 더 큰 순번을 받아 고친 결과를 덮어썼다(astra-6.3 SRV-01).
+    attempt = _begin_attempt(req.session_id)
+    _require_same_panel(req)
     out = _generate_outputs(req, lang)
     out["session_id"] = None
+    superseded = False
     try:
         store = get_store()
         if store is not None:
             from services import llm_backend
             backend = llm_backend.active()
             email = normalize_email(req.email)
+            # 이번 판정의 차수. 같은 세션을 다시 판정하면(환자가 결과를 고친 경우) 바뀐다 — 그 전에 시작한
+            # 번역이 늦게 끝나도 이 판정의 산출물을 덮어쓰지 못한다(store.save_localized 가 거절한다).
+            revision = uuid.uuid4().hex
             sid = store.save_session(session_id=req.session_id, email=email, lang=stored_lang, ui=out["ui"],
                                      input_data=_input_data(req), summary=out["summary"],
-                                     assessments=out["assessments"])
-            _store_localized(store, sid, stored_lang, out, backend)
-            others = [code for code in LANGS if code != stored_lang]
-            if settings.i18n_background:
-                for code in others:
-                    store.save_localized(sid, code, "pending")
-                background_tasks.add_task(_run_i18n_job, sid, req, others, backend)
-            out["session_id"] = sid
-            # 이미 다른 주소에 묶인 세션이면 연결은 바뀌지 않는다 — 그때는 주소를 돌려주지 않는다
-            out["user_email"] = email if email and store.session_email(sid) == email else None
-            out["i18n"] = {code: v["status"] for code, v in _i18n_status(store, sid).items()}
-            logger.info("세션 저장: session#%s lang=%s 양성 %d건", session_tag(sid), stored_lang,
-                        len(out["assessments"]))
+                                     assessments=out["assessments"], revision=revision, attempt=attempt)
+            superseded = sid is None
+            if not superseded:
+                _store_localized(store, sid, stored_lang, out, backend, revision)
+                others = [code for code in LANGS if code != stored_lang]
+                if settings.i18n_background:
+                    for code in others:
+                        store.save_localized(sid, code, "pending", revision=revision)
+                    background_tasks.add_task(_run_i18n_job, sid, req, others, backend, revision)
+                out["session_id"] = sid
+                # 이미 다른 주소에 묶인 세션이면 연결은 바뀌지 않는다 — 그때는 주소를 돌려주지 않는다
+                out["user_email"] = email if email and store.session_email(sid) == email else None
+                out["i18n"] = {code: v["status"] for code, v in _i18n_status(store, sid, revision).items()}
+                logger.info("세션 저장: session#%s lang=%s 양성 %d건", session_tag(sid), stored_lang,
+                            len(out["assessments"]))
     except Exception as e:  # noqa: BLE001
         logger.error("세션 저장 실패(응답은 정상 반환): %s", type(e).__name__)
+    if superseded:
+        logger.info("판정 결과 버림(같은 세션의 나중 판정이 있음): session#%s", session_tag(req.session_id))
+        raise api_error(409, "superseded", "이 결과를 고친 더 새로운 판정 요청이 있어 이 요청의 결과는 쓰지 않습니다.")
     return out
+
+
+def _begin_attempt(session_id: Optional[str]) -> Optional[int]:
+    """같은 세션 판정의 도착 순번(store.begin_attempt). 저장소가 없거나 모르는 세션이면 None — 저장은 새 세션을
+    만들므로 덮어쓸 판정이 없다. 순번을 받지 못하면 503: 예전에는 None 으로 넘겨 순서 확인 없이 저장해,
+    먼저 도착한 옛 판정이 고친 판정을 덮어쓸 수 있었다(astra-6.3 N-4)."""
+    if not session_id:
+        return None
+    try:
+        store = get_store()
+        if store is None:
+            if not settings.storage_enabled:
+                return None         # 저장 없이 운영하는 배포 — 저장하지 않으므로 덮어쓸 판정도 없다
+            # 저장은 켜져 있는데 DB 를 열지 못했다. 순번 없이 계속하면 저장소가 살아난 뒤 순번 없이 저장해,
+            # 그 사이 순번을 받아 저장한 고친 판정을 덮어쓴다(astra-6.3 4차 검증).
+            raise RuntimeError("store unavailable")
+        return store.begin_attempt(session_id)
+    except Exception as e:  # noqa: BLE001
+        logger.error("판정 순번 등록 실패(저장하지 않음): %s", type(e).__name__)
+        raise api_error(503, "store_unavailable", "결과 저장소를 쓸 수 없어 판정을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
 
 class ChatRequest(ClassifyRequest):
@@ -929,9 +1054,22 @@ def chat(req: ChatRequest):
       모르는 값이면 답만 하고 저장하지 않는다(세션은 /api/classify 만 만든다). 응답의 session_id 는
       저장한 세션의 id, 저장하지 않았으면 null 이다.
     """
-    from services.result_chat_service import get_result_chat_service
+    from services.result_chat_service import get_result_chat_service, is_emergency
     from services.translation_service import translation_scope
-    result, answers, _ignored = _classified(req)
+    user_msgs = [m for m in (req.messages or []) if m.get("role") == "user"]
+    # 응급 문장은 항원 목록 확인·판정보다 먼저, 모든 요청에서 답한다. 응급 안내는 판정·문진 답이 필요 없다.
+    # 예전에는 목록이 바뀐 요청이 409 로 끝나 브라우저가 질문을 버렸고(astra-6.3 R3-2), 목록이 맞아도 판정을
+    # 먼저 돌려 망가진 문진 답 하나가 '숨을 못 쉬겠어요'를 500 으로 만들었다(R4-2).
+    if is_emergency(str((user_msgs[-1].get("content") if user_msgs else "") or "").strip()):
+        return _emergency_chat_reply(req, normalize_lang(req.lang))
+    _require_same_panel(req)          # 답(agnN)이 다른 항원 목록을 가리키면 그 답으로 상담하지 않는다
+    try:
+        result, answers, _ignored = _classified(req)
+    except Exception as e:  # noqa: BLE001
+        # 판정이 예상하지 못한 입력으로 실패했다. 응급 문장은 위에서 이미 답했다. 보통 질문은 500 대신
+        # 읽을 수 있는 오류로 끝낸다 — 브라우저는 질문을 입력 칸에 되돌려 둔다.
+        logger.error("상담용 판정 실패: %s", type(e).__name__)
+        raise api_error(422, "unreadable_input", "검사결과나 문진 답을 읽지 못했습니다. 문진을 다시 받아 답해 주세요.")
 
     patient_info = {
         "name": req.ocr.patient.name,
@@ -948,6 +1086,20 @@ def chat(req: ChatRequest):
     # 바꾸지 않는다 — 어느 답변이 번역되지 않았는지는 suggestions[].translation 에 항목별로 있다.
     out["translation"] = _translation_counts(scope)
     out["has_api_key"] = _api_key_ok()
+    out["session_id"] = _store_chat_turn(req, lang, out)
+    return out
+
+
+def _emergency_chat_reply(req: "ChatRequest", lang: str) -> Dict[str, Any]:
+    """응급 문장의 답. 지금 증상과 거주국만 쓴다(판정·문진 답을 읽지 않는다 — 판정이 실패해도 답한다).
+    모양은 보통 상담 답과 같다(web/shared.js askChat 이 reply·suggestions·has_api_key·translation 을 읽는다).
+    추천 질문은 판정이 있어야 만들 수 있어 비운다."""
+    from services.result_chat_service import DISCLAIMER, emergency_text
+    from services.translation_service import translation_scope
+    with translation_scope() as scope:          # 미리 쓴 세 언어 문장 — 번역할 문장이 없다
+        reply = emergency_text(lang, getattr(req.screening, "residence_country", None))
+    out = {"reply": reply, "source": "emergency", "disclaimer": DISCLAIMER[lang], "suggestions": [],
+           "translation": _translation_counts(scope), "has_api_key": _api_key_ok()}
     out["session_id"] = _store_chat_turn(req, lang, out)
     return out
 
@@ -1211,7 +1363,9 @@ def fhir(req: ClassifyRequest):
     - Condition/Observation(survey)/QuestionnaireResponse: 환자 문진의 기저 질환·증상(screening_bundle)
     - AllergyIntolerance: 양성/의심 알러젠 전부 (임상적 유의=confirmed, 감작·미확정=unconfirmed),
       criticality/clinicalStatus 코딩, 꽃가루-음식 교차반응(OAS) 음식도 포함
+    오류: 409 panel_changed(panel_key 가 지금 항원 목록과 다름 — /api/classify 와 같다)
     """
+    _require_same_panel(req)
     return _fhir_bundles(req)
 
 
@@ -1266,7 +1420,7 @@ def session_status(session_id: str):
     done 은 더 기다릴 언어가 없다는 뜻이다(전부 성공했다는 뜻이 아니다)."""
     store = _require_store()
     session = _require_session(store, session_id)
-    langs = _i18n_status(store, session_id)
+    langs = _i18n_status(store, session_id, session["revision"])
     return {
         "session_id": session_id,
         "lang": session["lang"],
@@ -1288,7 +1442,8 @@ def session_outputs(session_id: str, lang: str):
     if code not in LANGS:
         raise api_error(400, "unsupported_lang", f"지원 언어는 {', '.join(LANGS)} 입니다.")
     lang = code
-    row = store.get_localized(session_id, lang)
+    # 요약(session)과 판정·리포트(row)가 같은 판정에서 나오게 세션의 판정 차수로 읽는다
+    row = store.get_localized(session_id, lang, session["revision"])
     status = row["status"] if row else "missing"
     if status != "ready":
         raise HTTPException(status_code=409, detail={
@@ -1328,7 +1483,7 @@ def session_report_pdf(session_id: str, lang: Optional[str] = None):
     code = (lang or session["lang"] or "ko").lower().replace("_", "-").split("-")[0]
     if code not in LANGS:
         raise api_error(400, "unsupported_lang", f"지원 언어는 {', '.join(LANGS)} 입니다.")
-    row = store.get_localized(session_id, code)
+    row = store.get_localized(session_id, code, session["revision"])
     status = row["status"] if row else "missing"
     if status != "ready" or not row.get("report_document_html"):
         raise HTTPException(status_code=409, detail={
@@ -1439,11 +1594,12 @@ def session_email(session_id: str, req: EmailResultsRequest, request: Request):
     if not include:
         raise api_error(400, "nothing_to_send", "보낼 자료를 하나 이상 고르세요(report/cardnews/fhir).")
 
-    # 요청 언어 → 세션 언어 → 한국어 순으로 준비된(번역이 끝난) 산출물을 고른다
+    # 요청 언어 → 세션 언어 → 한국어 순으로 준비된(번역이 끝난) 산출물을 고른다.
+    # 첨부할 리포트·카드뉴스와 FHIR 번들(session["input"])이 같은 판정에서 나오게 세션의 판정 차수로 읽는다.
     wanted = _req_lang(req.lang or session["lang"])
     row = None
     for code in dict.fromkeys([wanted, session["lang"], "ko"]):
-        cand = store.get_localized(session_id, code)
+        cand = store.get_localized(session_id, code, session["revision"])
         if cand and cand["status"] == "ready":
             row = cand
             break
@@ -1498,8 +1654,8 @@ def session_email(session_id: str, req: EmailResultsRequest, request: Request):
         logger.warning("결과 메일 발송 실패: session#%s (%s)", session_tag(session_id), type(e).__name__)
         store.finish_email(delivery_id, "failed", lang=lang, error=type(e).__name__, attachments=names)
         raise api_error(502, "send_failed", "메일을 보내지 못했습니다. 잠시 후 다시 시도하세요.")
+    # 발송 완료와 수신자 고정을 한 트랜잭션으로 — 익명 세션이면 받는 주소의 사용자로 연결된다(이미 연결돼 있으면 그대로)
     store.finish_email(delivery_id, "sent", lang=lang, attachments=names)
-    store.attach_user(session_id, to)      # 익명 세션이면 받는 주소의 사용자로 연결(이미 연결돼 있으면 그대로)
     return {"ok": True, "session_id": session_id, "to": to, "lang": lang, "requested_lang": wanted,
             "fallback": lang != wanted, "attachments": names}
 

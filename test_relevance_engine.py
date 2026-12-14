@@ -318,8 +318,9 @@ def test_spt_observation_components_item5():
     )
     b = FHIRService().create_observation_bundle(ocr, patient_id="SPT")
     obs = b["entry"][0]["resource"]
-    # 방법(method) = 히스타민 양성대조 concept
-    assert obs.get("method", {}).get("coding"), "SPT method(히스타민 대조) 코딩 누락"
+    # 방법(method) = 검사 기법(텍스트). 히스타민 양성대조 시약 concept 은 기법이 아니다(astra-6.3 FHIR-08)
+    assert "prick" in obs.get("method", {}).get("text", "").lower(), "SPT method 텍스트 누락"
+    assert not obs["method"].get("coding"), "대조 시약 concept 을 method 로 쓰지 않는다"
     # 대표값 valueQuantity = 파생 평균((3+5)/2=4)
     assert obs["valueQuantity"]["value"] == 4.0, f"SPT 대표 평균 파생 실패: {obs.get('valueQuantity')}"
     comps = {c["code"]["coding"][0]["code"]: c for c in obs.get("component", [])}
@@ -569,7 +570,8 @@ def test_crossreact_risk_vs_confirmed_item1():
     if not get_crossreactivity_service().has_data():
         print("✓ (skip) 레지스트리 미생성 — item1 교차반응 스킵")
         return
-    from services.questionnaire_service import get_questionnaire_engine, QP_CROSSREACT, _key
+    from services.questionnaire_service import (get_questionnaire_engine, QP_CROSSREACT, QP_FOOD_SYMPTOMS,
+                                                QP_SHELLFISH, _key)
     from services.fhir_service import FHIRService
     from services.report_service import get_report_service
     from services.cardnews_service import get_cardnews_service
@@ -582,7 +584,8 @@ def test_crossreact_risk_vs_confirmed_item1():
     eng = get_questionnaire_engine()
     eng.build(res, None)
     # 당근만 증상보고(confirmed) → 나머지 후보(사과 등)는 risk 로 분류돼야 함
-    ans = {QP_CROSSREACT + _key(0): ["Carrot"]}
+    # 교차반응 문항은 원인 음식에 증상이 있을 때만 열린다 — 부모 답 없이 보낸 교차반응 답은 화면처럼 버린다(2차 검토)
+    ans = {QP_FOOD_SYMPTOMS + _key(0): ["oral"], QP_CROSSREACT + _key(0): ["Carrot"]}
     eng.classify(res, ans, None)
     celery = res.assessments[0]
     assert "당근" in celery.crossreact_confirmed, f"confirmed 에 당근 없음: {celery.crossreact_confirmed}"
@@ -608,7 +611,7 @@ def test_crossreact_risk_vs_confirmed_item1():
     ocr_s = OCRResult(test_type=TestType.MAST, patient=PatientInfo(name="갑각", test_date="2026-07-13"),
                       results=[_mast("Shrimp", "새우", 5.0, 3, AllergenCategory.FOOD, idx=1)])
     res_s = rs.build_assessments(ocr_s, None)
-    ans_s = {QP_CROSSREACT + _key(0): ["Crab"]}
+    ans_s = {QP_SHELLFISH + _key(0): "oral", QP_CROSSREACT + _key(0): ["Crab"]}
     eng.classify(res_s, ans_s, None)
     shrimp = res_s.assessments[0]
     assert shrimp.crossreact_confirmed == ["게"] and "바닷가재" in shrimp.crossreact_risk
@@ -645,9 +648,16 @@ def test_questionnaire_food_systemic_and_oas():
     eng.build(res, None)
     eng.classify(res, {Q_FOOD_SYSTEMIC: "yes", Q_OAS: "yes", QP_POLLEN + "spring_tree": "yes"}, None)
     by = {a.allergen_name: a for a in res.assessments}
-    assert by["Peanut"].relevance == ClinicalRelevance.CLINICALLY_RELEVANT
+    # astra-6.3 CLIN-08: '음식 전신 반응 있음' 한 가지 답으로 고르지 않은 음식을 확정하지 않는다.
+    # 어느 음식인지 고르지 않은 전신 반응 병력은 판정 근거에 따로 남긴다.
+    assert by["Peanut"].relevance == ClinicalRelevance.INDETERMINATE
     assert "전신" in by["Peanut"].rationale_ko
     assert "구강알레르기증후군" in by["Birch pollen"].rationale_ko  # OAS 교차반응 노트
+    # 전신 반응 음식으로 땅콩을 직접 고르면 확정한다
+    pk = f"agn{[a.allergen_name for a in res.assessments].index('Peanut')}"
+    eng.classify(res, {Q_FOOD_SYSTEMIC: "yes", "food_systemic_foods": [pk]}, None)
+    peanut = next(a for a in res.assessments if a.allergen_name == "Peanut")
+    assert peanut.relevance == ClinicalRelevance.CLINICALLY_RELEVANT and "전신" in peanut.rationale_ko
     print("✓ food systemic reaction + OAS cross-reaction note")
 
 
@@ -912,7 +922,8 @@ def test_fhir_observation_codes_methods_and_absent_values():
     assert "398166005" not in codes(so[0], "code"), "'Performed'(398166005) 를 SPT 코드로 쓰면 안 됨"
     assert so[0]["valueQuantity"]["value"] == 4.0
     assert "valueQuantity" not in so[1] and so[1].get("dataAbsentReason"), so[1]
-    assert any(c.get("system", "").startswith("https://athena") for c in so[0]["method"]["coding"]), "OMOP 히스타민 대조 코딩 유지"
+    # 히스타민 양성대조 시약 concept(OMOP)은 method 가 아니라 대조 측정 Observation 의 code 에 쓴다(astra-6.3 FHIR-08)
+    assert "prick" in so[0]["method"]["text"].lower() and not so[0]["method"].get("coding"), so[0]["method"]
     print("✓ FHIR Observation 정밀화: 검증된 SCTID code/method + 0·<LoD·N/A 값 표현 + class component")
 
 

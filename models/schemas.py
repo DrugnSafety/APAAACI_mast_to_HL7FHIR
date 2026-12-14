@@ -6,7 +6,7 @@ Pydantic Models and Schemas
 import re
 from typing import List, Optional, Dict, Any, Literal, Union
 from datetime import datetime, date
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, model_validator, validator
 from enum import Enum
 
 
@@ -128,6 +128,20 @@ class AllergenResult(BaseModel):
 
     class Config:
         populate_by_name = True  # 'class' alias 와 'class_value' 필드명 모두 허용
+
+    @model_validator(mode="after")
+    def _unit_from_value_cell(self):
+        """단위 칸이 비었으면 수치 칸에 함께 찍힌 농도 단위('>100 (IU/L)'·'<0.35 [IU]/mL')를 쓴다.
+
+        단위 칸이 비었다고 kU/L 로 보면 '>100 IU/L'(= 0.1 kU/L 초과)가 100 kU/L 초과(양성)가 된다(2026-12-12 5차 검토).
+        단위 칸에 값이 있으면 그 값을 둔다 — 확인 화면에서 사용자가 고친 단위를 옛 표기로 되돌리지 않는다(6차 검토).
+        판독 직후의 행은 OCR 파서가 수치 칸의 단위를 단위 칸에 먼저 옮겨 둔다.
+        """
+        if not (self.unit or "").strip():
+            printed = bound_unit(self.value_text)
+            if printed:
+                self.unit = printed
+        return self
 
 
 class OCRResult(BaseModel):
@@ -579,6 +593,11 @@ def normalize_class_token(value) -> Optional[int]:
     if up in roman:
         return roman[up]
 
+    # 음수 표기('-1', '−2.5')는 등급이 아니다 — 부호를 떼고 1급으로 읽으면 음성 칸의 표시가 양성이 된다
+    # 범위 표기('1-2', '0 - 1')는 숫자 뒤의 이음표라 여기 걸리지 않는다. 'Class -1' 처럼 말 뒤에 띄어 쓴 음수는 걸린다.
+    if re.search(r"(?:^|[^\d\s]\s+)[-−–‐－﹣]\s*\d", token):
+        return None
+
     # 'Class 3' · '3급' · '3级' · 'grade 3' 처럼 숫자를 감싼 표기
     m = re.search(r"(\d+(?:\.\d+)?)", token)
     if m:
@@ -590,12 +609,119 @@ def normalize_class_token(value) -> Optional[int]:
     return None
 
 
+# 비교 연산자가 붙은 수치 표기('<0.35', '>100', '≥100', '≤0.35'). OCR·판정·FHIR 이 같은 파서를 쓴다.
+_BOUND_OPS = {"<": "<", ">": ">", "<=": "<=", ">=": ">=", "≤": "<=", "≥": ">=", "＜": "<", "＞": ">",
+              "≦": "<=", "≧": ">="}
+# 숫자 뒤에는 단위만 온다. 지수 표기('>1e-3')는 가수만 읽으면 값이 1000배 달라지므로 받지 않는다(None → 확인 필요).
+# 뒤에는 단위만 온다 — 아무 글자나 받으면 '>100 invalid' 가 100 초과(양성)로 읽힌다(2026-12-12 3차 검토).
+# 분자의 대괄호('[IU]/mL'·'k[IU]/L' — 이 프로젝트가 FHIR 에 쓰는 UCUM 표기)도 받는다. 빼면 '<0.35 [IU]/mL' 이
+# 구간으로 읽히지 않아 0.35(양성)로 남는다(2026-12-12 4차 검토).
+_BOUND_UNIT = r"(?:[\[(]?\s*(?:k?\[?I?UA?\]?|[mnμµu]g|P?AU)\s*/\s*(?:m?l|dl|㎖|ℓ)\s*[\])]?|mm|%)"
+_BOUND = re.compile(r"^\s*(<=|>=|[<>≤≥＜＞≦≧])\s*(\d*[.,]\d+|\d+)(?![eE][-+]?\d)\s*(" + _BOUND_UNIT + r")?\s*$", re.I)
+
+_CLASS_POSITIVE_WORDS = frozenset({"p", "pos", "positive", "양성", "阳性", "陽性"})
+_CLASS_NEGATIVE_WORDS = frozenset({"n", "neg", "negative", "음성", "阴性", "陰性"})
+
+
+def class_polarity(class_value) -> Optional[str]:
+    """결과지가 찍은 class 의 극성 — 'positive' / 'negative' / None(등급 표기가 아니다).
+
+    숫자 등급(0-6·'Class 3'·'+++'·'Ⅲ')과 정성 판정(P/N·양성/음성·阳性/阴性)을 함께 읽는다.
+    OCR 판정·검증 표시가 같은 함수를 쓴다(RelevanceService.class_polarity 와 같은 규칙).
+    """
+    c = normalize_class_token(class_value)
+    if c is not None:
+        return "positive" if c >= 1 else "negative"
+    t = re.sub(r"\s+", "", str(class_value or "")).lower()
+    if t in _CLASS_POSITIVE_WORDS:
+        return "positive"
+    if t in _CLASS_NEGATIVE_WORDS:
+        return "negative"
+    return None
+
+
+def class_bound_conflict(class_value, value_text) -> bool:
+    """class 의 극성과 '<0.35'·'>100' 같은 구간 표기가 서로 반대인가(class 3 + '<0.35', class 0 + '>100', P + '<0.35')."""
+    by_class, by_bound = class_polarity(class_value), bound_status(value_text)
+    return bool(by_class) and by_bound in ("positive", "negative") and by_bound != by_class
+
+# sIgE 양성 경계(kU/L = IU/mL) — class 1 의 하한
+SIGE_POSITIVE_CUTOFF = 0.35
+
+
+def parse_bound(text) -> Optional[tuple]:
+    """'<0.35' → ('<', 0.35), '≥100' → ('>=', 100.0). 비교 연산자 표기가 아니면 None.
+
+    연산자를 버리지 않는다 — '>100' 은 '100 초과'이지 '측정 안 됨'이 아니고, '≤0.35' 는 '<0.35' 와 다르다.
+    """
+    if text is None:
+        return None
+    m = _BOUND.match(str(text))
+    if not m:
+        return None
+    try:
+        return _BOUND_OPS[m.group(1)], float(m.group(2).replace(",", "."))
+    except (KeyError, ValueError):
+        return None
+
+
+def bound_unit(text) -> Optional[str]:
+    """구간 표기에 함께 찍힌 농도 단위 — '>100 (IU/L)' → 'IU/L', '<0.35 [IU]/mL' → 'IU/mL'. 없으면 None.
+
+    단위 칸이 비었을 때 이 단위를 쓴다. 버리면 '>100 (IU/L)'(= 0.1 kU/L 초과)가 기본 단위 kU/L 의 100 초과가 된다.
+    """
+    if text is None:
+        return None
+    m = _BOUND.match(str(text))
+    if not m or not m.group(3) or "/" not in m.group(3):
+        return None
+    return re.sub(r"[\[\]()\s]", "", m.group(3))
+
+
+def bound_status(text, cutoff: float = SIGE_POSITIVE_CUTOFF) -> Optional[str]:
+    """비교 연산자 표기가 나타내는 구간 전체가 양성 경계의 어느 쪽인가.
+
+    'positive'      — 구간 전체가 경계 이상 ('>100', '>=0.35')
+    'negative'      — 구간 전체가 경계 미만 ('<0.35', '<=0.34')
+    'indeterminate' — 구간이 경계를 걸친다 ('<1.0', '<=0.35', '>0.1') → 음성·양성으로 단정하지 않는다
+    None            — 비교 연산자 표기가 아니다
+    """
+    b = parse_bound(text)
+    if b is None:
+        return None
+    op, x = b
+    if op in (">", ">="):
+        return "positive" if x >= cutoff else "indeterminate"
+    if op == "<":
+        return "negative" if x <= cutoff else "indeterminate"
+    return "negative" if x < cutoff else "indeterminate"      # '<=' — 경계값 자체는 양성(class 1)이다
+
+
+_WHEAL = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:[x×X*✕]\s*(\d+(?:\.\d+)?))?\s*(?:mm)?\s*$")
+
+
+def parse_wheal_mean(size_text) -> Optional[float]:
+    """SPT 팽진 표기 → 평균 직경(mm). '5x5'·'5×5'·'5*5'·'4.5 X 3 mm' → 두 지름의 평균, '6' → 6.0.
+
+    못 읽으면 None — 호출하는 쪽이 '빈칸'과 '읽지 못함'을 구분해야 한다.
+    구분 기호마다 다르게 처리하던 곳이 있어, '5×5' 가 평균 없는 행(판정 불가)이 된 적이 있다(2026-12-12 검토).
+    """
+    if size_text is None:
+        return None
+    m = _WHEAL.match(str(size_text).replace(",", "."))
+    if not m:
+        return None
+    a = float(m.group(1))
+    return (a + float(m.group(2))) / 2 if m.group(2) is not None else a
+
+
 def determine_interpretation(
     test_type: TestType,
     mean_mm: Optional[float] = None,
     class_value: Optional[Union[int, str]] = None,
     value: Optional[float] = None,
-    histamine_control: Optional[float] = None
+    histamine_control: Optional[float] = None,
+    value_text: Optional[str] = None,
 ) -> InterpretationType:
     """검사 결과 해석"""
     if test_type == TestType.SPT:
@@ -615,20 +741,26 @@ def determine_interpretation(
     elif test_type in (TestType.MAST, TestType.UNICAP):
         # MAST/UniCAP 양성 기준: Class 1 이상 또는 0.35 kU/L 이상
         if class_value is not None and str(class_value).strip() != "":
-            token = str(class_value).strip().upper()
-            c = normalize_class_token(class_value)
-            if c is not None:
-                return (InterpretationType.POSITIVE if c >= 1
-                        else InterpretationType.NEGATIVE)
-            if token in ("P", "POSITIVE", "양성", "阳性", "陽性"):
-                return InterpretationType.POSITIVE
-            if token in ("N", "NEGATIVE", "음성", "阴性", "陰性"):
-                return InterpretationType.NEGATIVE
+            by_class = class_polarity(class_value)
+            if by_class:
+                # class 0 인데 '>100', class 3 인데 '<0.35' — 행이 밀렸거나 한쪽을 잘못 읽은 것이다.
+                # 어느 쪽이 맞는지 여기서 정하지 않는다(확인 화면에서 원본과 대조).
+                by_bound = bound_status(value_text)
+                if by_bound in ("positive", "negative") and by_bound != by_class:
+                    return InterpretationType.UNKNOWN
+                return InterpretationType.POSITIVE if by_class == "positive" else InterpretationType.NEGATIVE
 
         if value is not None:
             if value >= 0.35:
                 return InterpretationType.POSITIVE
             else:
                 return InterpretationType.NEGATIVE
+
+        # class·수치가 없고 '>100'·'<0.35' 같은 구간 표기만 있을 때 — 구간 전체가 한쪽일 때만 판정한다
+        status = bound_status(value_text)
+        if status == "positive":
+            return InterpretationType.POSITIVE
+        if status == "negative":
+            return InterpretationType.NEGATIVE
 
     return InterpretationType.UNKNOWN

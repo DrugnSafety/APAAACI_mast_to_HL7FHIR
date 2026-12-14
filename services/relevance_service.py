@@ -16,7 +16,7 @@ Relevance Service — 임상적 의미(감작 vs 실제 알레르기) 감별 엔
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from models.schemas import (
     OCRResult,
@@ -29,7 +29,9 @@ from models.schemas import (
     ScreeningProfile,
     TestedNegative,
     TestControl,
+    bound_status,
     normalize_class_token,
+    parse_wheal_mean,
     public_relevance,
 )
 from services.category_resolver import control_kind
@@ -48,6 +50,16 @@ ANSWER_LABELS_KO = {ANSWER_YES: "예", ANSWER_NO: "아니오", ANSWER_UNSURE: "�
 Q_EXPOSED = "exposed"
 Q_SYMPTOM = "symptom_on_exposure"
 Q_REPRODUCIBLE = "reproducible"
+
+# sIgE 양성 경계 0.35 는 kU/L 척도의 값이다. 같은 척도(1 kU/L = 1 kUA/L = 1 kIU/L = 1 IU/mL)의 단위만 이 경계로
+# 판정한다 — fhir_service.FHIRService._SIGE_UNITS 에서 배율이 1.0 인 단위와 같은 목록이다(대소문자·공백 무시).
+# IU/L(1,000배)·ng/mL·kU/mL·U/g·모르는 단위의 수치를 0.35 로 판정하면 100 IU/L(=0.1 kU/L)가 양성이 된다.
+_KUL_SCALE_UNITS = frozenset({"ku/l", "kua/l", "kiu/l", "iu/ml"})
+# SPT 크기 칸의 '반응 없음' 표기 — 빈칸과 같다(음성). 이 밖의 글자가 크기로 읽히지 않으면 '읽지 못함'이다.
+_SPT_NO_REACTION = frozenset({"", "-", "–", "—", "0", "neg", "negative", "음성", "nd", "none", "없음"})
+# 결과지가 class 칸에 숫자 대신 찍는 정성 판정(P/N·양성/음성·阳性/阴性). 숫자 등급은 normalize_class_token 이 읽는다.
+_CLASS_POSITIVE_WORDS = frozenset({"p", "pos", "positive", "양성", "阳性", "陽性"})
+_CLASS_NEGATIVE_WORDS = frozenset({"n", "neg", "negative", "음성", "阴性", "陰性"})
 
 
 def _month_overlap(peak_months: List[int], worse_months: List[int]) -> Optional[bool]:
@@ -98,8 +110,16 @@ class RelevanceService:
         mean_mm: Optional[float],
         value: Optional[float],
         class_value: Optional[Any],
+        unit: Optional[str] = None,
     ) -> Optional[str]:
-        """감작 강도(weak/moderate/strong) 계산"""
+        """감작 강도(weak/moderate/strong) 계산. 정할 근거가 없으면 None(화면·리포트는 강도를 적지 않는다).
+        unit: sIgE 단위 — kU/L 척도가 아니면(IU/L 등) 수치 경계(0.35·3.5·17.5)를 쓰지 않고 숫자 등급만 본다.
+        예전에는 class='P'·100 IU/L 이 kU/L 경계로 '강함'이 됐다(2026-12-12 3차 검토)."""
+        if test_type != TestType.SPT and RelevanceService.off_scale_unit(unit):
+            grade = normalize_class_token(class_value)
+            if grade is None or grade <= 0:
+                return None
+            return "weak" if grade <= 1 else "moderate" if grade <= 3 else "strong"
         # MAST/UniCAP class
         if class_value is not None:
             try:
@@ -138,15 +158,31 @@ class RelevanceService:
     _NON_ALLERGEN = re.compile(r"total\s*ige|총\s*ige|총ige", re.I)
 
     @classmethod
-    def result_status(cls, r: AllergenResult, test_type: TestType) -> str:
+    def result_status(cls, r: AllergenResult, test_type: TestType,
+                      negative_control_mm: Optional[float] = None) -> str:
         """행 하나의 판정: positive / negative / equivocal / unknown.
-        FHIR interpretation 과 '검사한 음성 항원' 목록이 같은 기준을 쓰도록 한 곳에 둔다."""
-        if cls._is_positive(r, test_type):
+        FHIR interpretation 과 '검사한 음성 항원' 목록이 같은 기준을 쓰도록 한 곳에 둔다.
+        negative_control_mm: SPT 음성 대조(생리식염수) 팽진 평균 — 있으면 대조 보정 기준을 쓴다(_is_positive)."""
+        if cls._is_positive(r, test_type, negative_control_mm):
             return "positive"
+        if test_type != TestType.SPT and cls.off_scale_unit(r.unit):
+            # 다른 척도 단위의 수치 — 0.35 kU/L 경계(수치·'<0.35' 구간·class 불일치 검사)를 쓰지 않는다.
+            # 결과지가 찍은 class 가 음성이면 음성, 없으면 '판정 안 함'(unknown)으로 남겨 확인하게 한다.
+            return "negative" if cls.class_polarity(r.class_value) == "negative" else "unknown"
+        if test_type != TestType.SPT and cls.class_bound_conflict(r):
+            return "unknown"          # class 와 구간 표기가 반대 — 판정하지 않고 '판정하지 않은 항목'에 적는다
         if r.interpretation == InterpretationType.EQUIVOCAL:
             return "equivocal"
         if test_type == TestType.SPT:
-            mm = r.mean_mm if r.mean_mm is not None else r.value
+            mm, unreadable = cls.spt_wheal_mm(r)
+            if unreadable:
+                return "unknown"      # 크기 칸에 글자는 있는데 읽지 못했다('5/3'·'?5') — '반응 없음'이 아니다
+            # 대조 보정 전에만 양성(3mm 이상)이거나, 판독 글자와 보정 수치가 어긋난 행은 '양성'도 '음성'도 아니다 —
+            # 판독 확인이 필요한 경계로 둔다(2026-12-12 검토: 생리식염수 1mm 에 땅콩 3mm 가 그대로 양성이 됐다).
+            if mm is not None and negative_control_mm is not None:
+                if (mm >= 3.0 or mm - negative_control_mm >= 3.0
+                        or r.interpretation == InterpretationType.POSITIVE):
+                    return "equivocal"
             # SPT 입력폼의 빈칸은 '반응 없음'이다(검사는 했다)
             if mm is None or mm < 2.0:
                 return "negative"
@@ -156,18 +192,26 @@ class RelevanceService:
             return "equivocal"
         if r.interpretation == InterpretationType.NEGATIVE:
             return "negative"
-        vt = (r.value_text or "").strip()
-        if vt.startswith("<"):
+        # '<0.35'·'>100'·'<1.0' 같은 구간 표기는 구간 전체가 경계의 한쪽일 때만 음성이다.
+        # 예전에는 '<' 로 시작하면 모두 음성이라 '<1.0'(0.35 를 걸친다)도 음성이 됐다.
+        bound = bound_status(r.value_text)
+        if bound == "negative":
             return "negative"
-        if r.class_value is not None:
-            c = normalize_class_token(r.class_value)
-            if c is not None:
-                return "negative" if c < 1 else "positive"
+        if bound == "positive":
+            # 여기까지 왔으면 class 가 0 이다 — '>100' 과 어긋난다(위의 수치·class 불일치와 같은 처리)
+            return "equivocal"
+        polarity = cls.class_polarity(r.class_value)
+        if bound == "indeterminate" and polarity is None:
+            # 구간이 경계를 걸친다('<1.0', '<=0.35') — class 도 없으면 음성·양성을 단정하지 않는다
+            return "equivocal"
+        if polarity is not None:
+            return polarity
         if r.value is not None:
             return "negative" if r.value < 0.35 else "positive"
         return "unknown"
 
-    def _tested_negative(self, r: AllergenResult, test_type: TestType) -> Optional[TestedNegative]:
+    def _tested_negative(self, r: AllergenResult, test_type: TestType,
+                         negative_control_mm: Optional[float] = None) -> Optional[TestedNegative]:
         name = (r.allergen_name or "").strip()
         if not name and not (r.korean_name or "").strip():
             return None
@@ -182,7 +226,7 @@ class RelevanceService:
             allergen_name=r.allergen_name,
             korean_name=r.korean_name or kb.get("korean_name"),
             category=normalize_category(kb.get("category")) if kb.get("category") else None,
-            status=self.result_status(r, test_type),
+            status=self.result_status(r, test_type, negative_control_mm),
             test_value=r.value if r.value is not None else r.mean_mm,
             value_text=r.value_text,
             test_unit=r.unit or ("mm" if test_type == TestType.SPT else "kU/L"),
@@ -201,7 +245,8 @@ class RelevanceService:
             kind = control_kind(r.allergen_name, r.korean_name or "", r.category)
             if not kind:
                 continue
-            value = r.mean_mm if (tt == TestType.SPT and r.mean_mm is not None) else r.value
+            # SPT 대조 값은 판정·보정과 같은 함수로 읽는다 — 크기 칸('6×4')만 있어도 값이 비지 않는다
+            value = self.spt_wheal_mm(r)[0] if tt == TestType.SPT else r.value
             has_value = value is not None or r.class_value is not None or bool(r.size_text or r.value_text)
             out.append(TestControl(
                 kind=kind, name=r.allergen_name or r.korean_name or "", korean_name=r.korean_name,
@@ -228,6 +273,20 @@ class RelevanceService:
             return f"class {c.class_value}"
         return c.size_text or ""
 
+    @staticmethod
+    def control_validity(c: TestControl) -> str:
+        """SPT 대조 한 행의 해석 — 'expected'(기대한 반응) / 'abnormal'(재어 봤더니 기대와 다름) /
+        'unreadable'(크기 칸에 글자는 있는데 수치로 읽지 못함, status 'unknown') / 'unspecified'(대조 종류 모름).
+        control_check 와 FHIR 대조 Observation 이 같은 분류를 쓴다. 예전에는 읽지 못한 생리식염수('1/1')가
+        '음성 대조에도 반응이 있다(피부묘기증)'로 적혔다(3차 검토). 빈칸·'-'·'0' 은 '반응 없음'으로 잰 값이다."""
+        if c.status == "unknown":
+            return "unreadable"
+        if c.kind == "positive":
+            return "expected" if c.status == "positive" else "abnormal"
+        if c.kind == "negative":
+            return "expected" if c.status == "negative" else "abnormal"
+        return "unspecified"
+
     @classmethod
     def control_check(cls, controls: List[TestControl], test_type: TestType) -> Optional[Dict[str, Any]]:
         """검사 대조로 본 검사 해석 가능 여부.
@@ -241,7 +300,8 @@ class RelevanceService:
         labels = cls._CONTROL_NAME_KO if test_type == TestType.SPT else {
             "positive": "양성 대조", "negative": "음성 대조", "unspecified": "대조"}
         items = [{"kind": c.kind, "label_ko": labels.get(c.kind, "대조"),
-                  "name": c.name, "value_text": cls._control_value_text(c), "status": c.status} for c in controls]
+                  "name": c.name, "value_text": cls._control_value_text(c), "status": c.status,
+                  "validity": cls.control_validity(c) if test_type == TestType.SPT else None} for c in controls]
         if test_type != TestType.SPT:
             if not items:
                 return None
@@ -252,18 +312,29 @@ class RelevanceService:
         neg = [c for c in controls if c.kind == "negative"]
         other = [c for c in controls if c.kind == "unspecified"]
         ok, caution = [], []
+        unreadable = [c for c in pos + neg if cls.control_validity(c) == "unreadable"]
+        pos_read = [c for c in pos if cls.control_validity(c) != "unreadable"]
+        neg_read = [c for c in neg if cls.control_validity(c) != "unreadable"]
+        # 읽지 못한 대조는 '반응 있음/없음'이 아니다 — 결과지에서 직접 확인하라고만 적는다
+        for c in unreadable:
+            caution.append(f"{cls._CONTROL_NAME_KO.get(c.kind, '대조')} 크기를 읽지 못했습니다"
+                           f"({cls._control_value_text(c) or '값 없음'}). 결과지에서 직접 확인하세요")
         if not pos:
             caution.append("양성 대조(히스타민) 값이 기록되지 않았습니다")
-        elif all(c.status == "positive" for c in pos):
-            ok.append(f"양성 대조 반응 확인({cls._control_value_text(pos[0])})")
+        elif not pos_read:
+            pass
+        elif all(cls.control_validity(c) == "expected" for c in pos_read):
+            ok.append(f"양성 대조 반응 확인({cls._control_value_text(pos_read[0])})")
         else:
-            caution.append(f"양성 대조(히스타민) 반응이 약하거나 없습니다({cls._control_value_text(pos[0]) or '값 없음'}). "
+            bad = next(c for c in pos_read if cls.control_validity(c) == "abnormal")
+            caution.append(f"양성 대조(히스타민) 반응이 약하거나 없습니다({cls._control_value_text(bad) or '값 없음'}). "
                            "항히스타민제 복용 등으로 피부 반응이 줄었을 수 있어 음성 결과를 그대로 믿기 어렵습니다")
-        if neg:
-            if all(c.status == "negative" for c in neg):
-                ok.append(f"음성 대조 음성({cls._control_value_text(neg[0]) or '반응 없음'})")
+        if neg_read:
+            if all(cls.control_validity(c) == "expected" for c in neg_read):
+                ok.append(f"음성 대조 음성({cls._control_value_text(neg_read[0]) or '반응 없음'})")
             else:
-                caution.append(f"음성 대조에도 반응이 있습니다({cls._control_value_text(neg[0])}). 피부묘기증처럼 "
+                bad = next(c for c in neg_read if cls.control_validity(c) == "abnormal")
+                caution.append(f"음성 대조에도 반응이 있습니다({cls._control_value_text(bad)}). 피부묘기증처럼 "
                                "긁히기만 해도 부푸는 피부에서는 양성 결과가 실제보다 크게 보일 수 있습니다")
         extra = [f"대조 {cls._control_value_text(c)}".strip() for c in other]
         if caution:
@@ -272,7 +343,96 @@ class RelevanceService:
         return {"status": "ok", "items": items, "line_ko": "검사 대조: " + " / ".join(ok + extra) + "."}
 
     @staticmethod
-    def _is_positive(r: AllergenResult, test_type: TestType) -> bool:
+    def spt_wheal_mm(r: AllergenResult) -> Tuple[Optional[float], bool]:
+        """SPT 팽진 평균(mm)과 '크기를 읽지 못함' 여부 — (평균, 읽지 못함).
+        mean_mm → size_text(장×단 평균, parse_wheal_mean) → value 순이다(fhir_service._spt_mean 과 같은 순서).
+        예전 판정은 mean_mm·value 만 봐서, 크기 칸에 '5×3' 만 있는 행(평균 4mm)이 음성이 됐다(2026-12-12 검토).
+        빈칸·'-'·'0'·'음성' 은 반응 없음 (None, False). 글자는 있는데 크기로 읽히지 않으면('5/3'·'?5') (None, True).
+        mean_mm·value 가 없고 크기 칸이 빈칸·반응 없음 표시인데 class 가 양성 등급('3+')이면 (None, True)."""
+        if r.mean_mm is not None:
+            return r.mean_mm, False
+        size = (r.size_text or "").strip()
+        no_mark = size.lower().replace(" ", "") in _SPT_NO_REACTION
+        if no_mark and r.value is None and RelevanceService.class_polarity(r.class_value) == "positive":
+            # 크기 칸이 비었거나 '반응 없음' 표시('-'·'0')인데 class 칸에 양성 등급('3+')이 찍혔다 — '반응 없음'이
+            # 아니라 '찍혔지만 크기를 읽지 못함'이다(크기 칸의 '3+' 와 같다). 예전에는 class 3+ 인 D. farinae 가
+            # 음성, class 1+ 인 생리식염수가 '대조 반응 없음 — 적절'이 됐다(5차 검토). 숫자(mean_mm·value)가 있으면
+            # 숫자가 이기고, class 가 0·음성·빈칸이면 예전처럼 반응 없음이다.
+            return None, True
+        mean = parse_wheal_mean(size) if size else None
+        if mean is not None:
+            return mean, False
+        if r.value is not None:
+            return r.value, False
+        return None, not no_mark
+
+    @staticmethod
+    def off_scale_unit(unit: Optional[str]) -> bool:
+        """sIgE 단위가 kU/L 척도가 아니라 0.35 경계를 쓸 수 없는가. 단위가 없으면 kU/L 로 본다(False)."""
+        u = re.sub(r"\s+", "", unit or "").lower()
+        return bool(u) and u not in _KUL_SCALE_UNITS
+
+    @staticmethod
+    def class_bound_conflict(r: AllergenResult) -> bool:
+        """결과지의 class 극성과 구간 표기(value_text '<0.35'·'>100')가 서로 반대인가 — sIgE·kU/L 척도 행만.
+        예) class 3 + '<0.35'. 어느 쪽이 맞는지 알 수 없으므로 판정하지 않는다(unknown). OCR 의
+        determine_interpretation 도 이 경우 UNKNOWN 이다. 예전에는 class 가 먼저 읽혀 양성이 됐다(3차 검토)."""
+        polarity = RelevanceService.class_polarity(r.class_value)
+        bound = bound_status(r.value_text)
+        return (polarity is not None and bound in ("positive", "negative") and polarity != bound)
+
+    @staticmethod
+    def class_polarity(class_value) -> Optional[str]:
+        """결과지가 찍은 class 의 극성 — 'positive' / 'negative' / None(등급 표기가 아니다).
+        숫자 등급(0-6·'Class 3'·'+++'·'Ⅲ')은 normalize_class_token 으로, 정성 판정(P/N·양성/음성·阳性/阴性)은
+        단어로 읽는다. 단위와 무관한 판정이라 다른 척도 단위(IU/L 등)의 행에서도 그대로 쓴다.
+        예전에는 normalize_class_token 만 봐서 class='P' 인 IU/L 행이 '판정 안 함'이 됐다(2026-12-12 검토)."""
+        c = normalize_class_token(class_value)
+        if c is not None:
+            return "positive" if c >= 1 else "negative"
+        t = re.sub(r"\s+", "", str(class_value or "")).lower()
+        if t in _CLASS_POSITIVE_WORDS:
+            return "positive"
+        if t in _CLASS_NEGATIVE_WORDS:
+            return "negative"
+        return None
+
+    @staticmethod
+    def negative_control_mm(ocr_result: OCRResult) -> Optional[float]:
+        """SPT 음성 대조(생리식염수) 팽진 평균(mm) — 결과 행으로 왔으면 그 값, 아니면 환자 정보 칸의 값.
+        SPT 가 아니거나 값이 없으면 None. 판정(_is_positive)·FHIR interpretation 이 같은 값을 쓴다.
+        행의 값은 spt_wheal_mm(mean_mm → size_text → value)로 읽는다 — 대조 상태·대조 값과 같은 함수다.
+        예전에는 value 를 size_text 보다 먼저 읽어, size_text='4×4'·value=0 인 생리식염수가 보정에는 0mm,
+        대조 상태에는 4mm 로 쓰였다."""
+        if ocr_result.test_type != TestType.SPT:
+            return None
+        for r in ocr_result.results:
+            if control_kind(r.allergen_name, r.korean_name or "", r.category) != "negative":
+                continue
+            mm, _unreadable = RelevanceService.spt_wheal_mm(r)
+            if mm is not None:
+                return mm
+        return ocr_result.patient.negative_control_mean_mm
+
+    @staticmethod
+    def _is_positive(r: AllergenResult, test_type: TestType,
+                     negative_control_mm: Optional[float] = None) -> bool:
+        # SPT 양성 = 팽진이 음성 대조(생리식염수)보다 3mm 이상 크다. 대조 값이 있으면 판독 글자보다 이 수치를 따른다 —
+        # 판독(양성)이 보정 수치와 어긋나면 양성으로 세지 않고 result_status 가 '판독 확인 필요'로 둔다.
+        # 대조 값이 0mm 로 기록됐어도 대조가 있는 것이다(is not None) — 판독 글자(양성)만으로 3mm 미만 팽진을 양성이라
+        # 하지 않고 result_status 가 '판독 확인 필요'로 둔다. 대조 값이 없으면(None) 예전 기준 그대로다.
+        if test_type == TestType.SPT and negative_control_mm is not None:
+            mm, _unreadable = RelevanceService.spt_wheal_mm(r)
+            if mm is not None:
+                return (mm - negative_control_mm >= 3.0
+                        and r.interpretation != InterpretationType.NEGATIVE)
+        # 다른 척도 단위(IU/L·ng/mL·kU/mL·U/g·모르는 단위)의 sIgE 는 0.35 kU/L 경계로 판정하지 않는다.
+        # 단위 제한은 '수치로 양성을 추정하는 것'에만 걸린다. 결과지가 찍은 class(숫자·P/N·양성/음성)는 그대로 쓴다.
+        if test_type != TestType.SPT and RelevanceService.off_scale_unit(r.unit):
+            return RelevanceService.class_polarity(r.class_value) == "positive"
+        # class 와 구간 표기가 반대면 판독 글자(양성)도 믿지 않는다 — 어느 칸을 잘못 읽었는지 모른다
+        if test_type != TestType.SPT and RelevanceService.class_bound_conflict(r):
+            return False
         # 명시적 양성/음성만 신뢰; UNKNOWN/EQUIVOCAL 은 아래 수치 기반으로 재판정
         if r.interpretation is not None:
             if isinstance(r.interpretation, InterpretationType):
@@ -290,12 +450,16 @@ class RelevanceService:
         # interpretation 없을 때 수치 기반
         value = r.value if r.value is not None else r.mean_mm
         if test_type == TestType.SPT:
-            return (r.mean_mm or value or 0) >= 3.0
-        if r.class_value is not None:
-            try:
-                return int(r.class_value) >= 1
-            except (ValueError, TypeError):
-                pass
+            mm, _unreadable = RelevanceService.spt_wheal_mm(r)     # 크기 칸('5×3')만 있어도 평균으로 본다
+            return (mm or 0) >= 3.0
+        polarity = RelevanceService.class_polarity(r.class_value)
+        if polarity is not None:
+            return polarity == "positive"
+        if value is None:
+            # 수치 없이 '>100' 같은 구간 표기만 있다 — 구간 전체가 경계 이상일 때만 양성
+            bound = bound_status(r.value_text)
+            if bound is not None:
+                return bound == "positive"
         return (value or 0) >= 0.35
 
     # ---------- 평가 초기화 ----------
@@ -309,6 +473,7 @@ class RelevanceService:
         negatives: List[TestedNegative] = []
         worse_months = screening.worse_months if screening else []
         controls = self._controls(ocr_result)
+        saline_mm = self.negative_control_mm(ocr_result)     # SPT 대조 보정(없으면 None — 예전 기준)
 
         for r in ocr_result.results:
             # 이름이 비어 있는 행(빈 추가 행 등)은 감별 대상에서 제외
@@ -317,8 +482,8 @@ class RelevanceService:
             # 검사 대조(히스타민·생리식염수)는 알러젠이 아니다 — 양성으로도 음성 항원으로도 세지 않는다
             if control_kind(r.allergen_name, r.korean_name or "", r.category):
                 continue
-            if not self._is_positive(r, ocr_result.test_type):
-                neg = self._tested_negative(r, ocr_result.test_type)
+            if not self._is_positive(r, ocr_result.test_type, saline_mm):
+                neg = self._tested_negative(r, ocr_result.test_type, saline_mm)
                 if neg is not None:
                     negatives.append(neg)
                 continue
@@ -327,9 +492,13 @@ class RelevanceService:
                 name=r.allergen_name,
                 category=str(r.category) if r.category else None,
                 korean_name=r.korean_name,
+                screening=screening,      # 안내 문장의 응급번호를 거주국에 맞춘다(벌독 '바로 …에 연락하기')
             )
             strength = self.compute_strength(
-                ocr_result.test_type, r.mean_mm, r.value, r.class_value
+                ocr_result.test_type,
+                # SPT 팽진은 판정과 같은 함수로 읽는다(크기 칸 '5×5' 만 있어도 강도가 빈칸이 되지 않게)
+                self.spt_wheal_mm(r)[0] if ocr_result.test_type == TestType.SPT else r.mean_mm,
+                r.value, r.class_value, unit=r.unit,
             )
             season_overlap = _month_overlap(kb.get("peak_months_korea", []), worse_months)
 

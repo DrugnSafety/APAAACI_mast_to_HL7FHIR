@@ -655,17 +655,22 @@ class ReportService:
     def _confirmed_food_alerts(self, relevance_result):
         """확인된 OAS·교차반응 음식을 '검사 양성 알러젠과 동급'으로 경고(C).
         음식은 우발적으로 다량 노출되기 쉬워 별도 강조가 필요하다."""
+        from services.questionnaire_service import unresolved_food_risks
+        # 버린 답에 심한 반응이 적혀 있던 음식 — '🟢 입·목 국소'(경증처럼 읽히는 배지)를 붙이지 않는다(5차 검토)
+        risky = {n for u in unresolved_food_risks(relevance_result.assessments)
+                 for n in (u.get("food"), u.get("food_ko")) if n}
         by_food: Dict[str, Dict[str, Any]] = {}
         for a in relevance_result.assessments:
             src = self._display_name(a)
             # 음식 경고는 '교차반응 자체의 증상 범위'를 쓴다(항원 노출 증상과 별개)
             sev = getattr(a, "crossreact_severity", None)
             for f in (getattr(a, "oas_foods", None) or []) + (getattr(a, "crossreact_confirmed", None) or []):
-                e = by_food.setdefault(md_text(f), {"triggers": [], "severity": sev})
+                f_sev = None if (f in risky and sev == "oral") else sev
+                e = by_food.setdefault(md_text(f), {"triggers": [], "severity": f_sev})
                 if src not in e["triggers"]:
                     e["triggers"].append(src)
-                if _CR_SEV_RANK.get(sev, 0) > _CR_SEV_RANK.get(e.get("severity"), 0):
-                    e["severity"] = sev
+                if _CR_SEV_RANK.get(f_sev, 0) > _CR_SEV_RANK.get(e.get("severity"), 0):
+                    e["severity"] = f_sev
         return by_food
 
     def build_patient_report_markdown(
@@ -697,6 +702,9 @@ class ReportService:
         tested = list(getattr(relevance_result, "tested_negatives", None) or [])
         negatives = [n for n in tested if n.status == "negative"]
         equivocal = [n for n in tested if n.status == "equivocal"]
+        # 판정하지 않은 행(status unknown) — 수치가 kU/L 척도가 아니거나(IU/L 등), SPT 크기를 읽지 못했거나,
+        # 값을 읽지 못했다. 검사지에 있는 항목이므로 리포트에서 사라지지 않게 모두 '판정하지 않은 항목'으로 적는다.
+        unjudged = [n for n in tested if n.status == "unknown"]
 
         def names(items):
             # Df/Dp 등 임상 그룹은 한 번만 표기(A1)
@@ -821,6 +829,10 @@ class ReportService:
             md.append("이번 문진에서는 노출 시 실제 증상과 뚜렷이 연관된 알러젠이 확인되지 않았습니다. "
                       "증상이 있을 때 어떤 상황이었는지 기록해 두면 다음 평가에 도움이 됩니다.")
         else:
+            # 음식별 반응 보고 — 교차반응 범위(자작나무 입·목, 참나무 아나필락시스)와, 같은 음식이 검사 항원으로
+            # 받은 판정(사과 아나필락시스)을 함께 본다. 문진 답이 없으므로 판정 결과에서 모은다.
+            from services.questionnaire_service import food_scope_from_assessments
+            food_reports = food_scope_from_assessments(relevance_result.assessments)
             # 실내/실외/음식으로 묶어 노출 관리 방식이 같은 것끼리 설명(C)
             for env in ("indoor", "outdoor", "sting", "food", "contact", "drug", "other"):
                 bucket = [a for a in relevant if self._env_group_of(a) == env]
@@ -828,7 +840,8 @@ class ReportService:
                     continue
                 md.append(f"### {self._ENV_LABEL[env]}")
                 for a, _g in self._collapse(bucket):   # Df/Dp 등은 한 번만 설명(A1)
-                    md.append(self._allergen_detail_md(a, detailed=True, lang=lang, screening=screening))
+                    md.append(self._allergen_detail_md(a, detailed=True, lang=lang, screening=screening,
+                                                       food_reports=food_reports))
 
         # 약물 — '실제 주의'에도 '감작만'에도 '관찰 필요'에도 넣지 않는다
         drug_md = care_guidance.drug_review_md(relevance_result.assessments, screening)
@@ -875,7 +888,7 @@ class ReportService:
                 md.append(observation_md)
 
         # 음성·경계 — 음성도 결과다. '검사 안 함'과 구분되도록 무엇을 검사해서 음성이었는지 남긴다
-        if negatives or equivocal:
+        if negatives or equivocal or unjudged:
             md.append("\n---\n")
             md.append("## ⚫ 검사했고 음성인 항목")
             if negatives:
@@ -887,6 +900,10 @@ class ReportService:
                 md.append("**경계값·판독 확인 필요** — 양성·음성을 단정하기 어려운 항목입니다. 원본 결과지를 "
                           "의료진과 함께 확인하세요.")
                 md.append(f"- {self._negative_names(equivocal, with_value=True)}")
+            if unjudged:
+                md.append("**판정하지 않은 항목** — 값을 읽지 못했거나, 수치의 단위가 kU/L 기준과 다르거나, 피부반응 "
+                          "크기를 읽지 못해 양성·음성을 정하지 않았습니다. 원본 결과지를 의료진과 함께 확인하세요.")
+                md.append("- " + ", ".join(self._unjudged_name(n) for n in unjudged))
 
         # 교차반응 관찰 음식(원인 항원별 그룹 + 확대 경고)
         md += self._crossreact_watchlist_md(relevance_result)
@@ -926,10 +943,11 @@ class ReportService:
 
         # 4. 추적 관리
         md.append("## 4️⃣ 📅 추적 관리")
+        # 응급 안내는 전신 증상 묶음과 같은 문장·같은 거주국 응급번호를 쓴다(care_guidance.emergency_line_ko)
         md.append(
             "- **증상 일지**: 증상이 있던 날의 날짜, 장소나 계절, 닿았던 것, 심한 정도(0~10)를 적어 두세요.\n"
             "- **재평가**: 증상이 새로 생기거나 달라지면 담당 의료진을 다시 만나세요. 변화가 없을 때의 정기 점검 간격은 진료에서 정합니다.\n"
-            "- **응급 상황**: 호흡곤란, 온몸 두드러기, 어지럼이 오면 아나필락시스일 수 있습니다. 바로 병원에 가세요."
+            f"- **응급 상황**: {care_guidance.emergency_line_ko(screening)}"
         )
 
         md.append("\n---\n")
@@ -1058,6 +1076,20 @@ class ReportService:
         return ", ".join(out)
 
     @staticmethod
+    def _unjudged_name(n) -> str:
+        """판정하지 않은 행 한 개 — 이름(결과지에 적힌 표기 단위, class). 표기가 하나도 없으면 '값 없음'."""
+        if (n.size_text or "").strip():
+            shown = n.size_text.strip()
+        elif (n.value_text or "").strip():
+            shown = f"{n.value_text.strip()} {n.test_unit or ''}".strip()
+        elif n.test_value is not None:
+            shown = f"{n.test_value:g} {n.test_unit or ''}".strip()
+        else:
+            shown = "값 없음"
+        cls = f", class {n.class_value}" if n.class_value not in (None, "") else ""
+        return f"{md_text(n.korean_name or n.allergen_name)} ({md_text(shown + cls)})"
+
+    @staticmethod
     def _first_sentences(text: str, n: int = 2, max_len: int = 110) -> str:
         """설명문을 앞 n문장(최대 max_len자)으로 줄인다 — 리포트 본문은 짧게, 나머지는 '더 알아보기'로."""
         text = (text or "").strip()
@@ -1067,7 +1099,8 @@ class ReportService:
         return trim_sentences(text, max_len, max_sentences=n)
 
     def _allergen_detail_md(self, a: "AllergenAssessment", detailed: bool = True,
-                            lang: str = "ko", screening=None) -> str:
+                            lang: str = "ko", screening=None,
+                            food_reports: Optional[Dict[str, List[Optional[str]]]] = None) -> str:
         """알러젠 1건의 리포트 블록. 읽는 순서를 강제한다:
         ① 이름 + 배지(칩) → ② 한 줄 결론 → ③ 지금 할 일(최대 3개) → ④ 더 알아보기(근거·특성·교차반응·면역치료).
         문장은 짧게, 쉼표는 줄이고, 행동을 먼저 쓴다(humanizer 원칙)."""
@@ -1139,9 +1172,23 @@ class ReportService:
             for i, tip in enumerate(avoid[:3], 1):
                 lines.append(f"{i}. {md_text(tip)}")
         if getattr(a, "oas_foods", None):
-            lines.append(
-                f"- 🍎 **입·목 증상이 있었던 음식:** {', '.join(md_text(f) for f in a.oas_foods)}. 생으로 먹을 때 주의하세요. "
-                f"익히면 대개 괜찮아지지만 목이나 호흡기까지 번지면 바로 진료를 받으세요.")
+            # '익히면 대개 괜찮다'는 입·목 증상만 보고된 음식에만 쓴다. 같은 음식이 다른 꽃가루 문항에서 전신·
+            # 아나필락시스로 보고됐거나 범위에 답하지 않았으면(None) 안심 문장 대신 진료 확인을 적는다(2026-12-12 검토).
+            from services.questionnaire_service import food_reports_lookup, oral_only
+            reports = food_reports or {}
+            unsafe = [f for f in a.oas_foods
+                      if not oral_only(food_reports_lookup(reports, f) or [a.crossreact_severity])]
+            foods = ", ".join(md_text(f) for f in a.oas_foods)
+            if not unsafe:
+                lines.append(
+                    f"- 🍎 **입·목 증상이 있었던 음식:** {foods}. 생으로 먹을 때 주의하세요. "
+                    f"익히면 대개 괜찮아지지만 목이나 호흡기까지 번지면 바로 진료를 받으세요.")
+            else:
+                lines.append(
+                    f"- 🍎 **교차반응으로 증상이 있었던 음식:** {foods}. "
+                    f"{', '.join(md_text(f) for f in unsafe)}{josa(unsafe[-1], '은는')} 전신 반응이나 심한 증상이 "
+                    f"있었거나 증상 범위를 알 수 없습니다. 익혀도 안전하다고 보지 마세요. 진료에서 확인하기 전에는 다시 먹지 마세요. "
+                    f"응급 대처 계획은 담당 의료진과 상의하세요.")
 
         # ④ 더 알아보기 — 근거와 배경. 본문 흐름을 끊지 않도록 보조 블록으로 묶는다
         more: List[str] = []

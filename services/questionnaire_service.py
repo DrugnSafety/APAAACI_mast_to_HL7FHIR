@@ -25,6 +25,7 @@ Questionnaire Service — 적응형(그룹화) 문진 엔진
 판정(classify): RelevanceAssessmentResult 의 각 assessment.relevance/rationale_ko 갱신
 """
 
+import json
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
@@ -261,6 +262,199 @@ CROSSREACT_SEVERITY_OPTIONS = [
     {"value": "systemic", "label": "전신 두드러기·복통 등 전신 증상이 있었어요"},
     {"value": "anaphylaxis", "label": "호흡곤란·어지럼 등 아나필락시스가 있었어요"},
 ]
+CROSSREACT_SEVERITIES = tuple(o["value"] for o in CROSSREACT_SEVERITY_OPTIONS)   # 가벼운 것부터
+_CR_RANK = {v: i for i, v in enumerate(CROSSREACT_SEVERITIES, 1)}
+
+
+def oral_only(reports) -> bool:
+    """그 음식의 보고가 모두 '입·목 국소'(oral)인가. 보고 값: oral / severe(입·목 증상이었지만 중증) /
+    systemic / anaphylaxis / None(범위 모름). oral 이 아닌 보고가 하나라도 있으면 False —
+    '익히면 대개 괜찮다'는 안심 문장은 True 일 때만 쓴다."""
+    reports = list(reports or [])
+    return bool(reports) and all(r == "oral" for r in reports)
+
+
+def _add_food_report(out: Dict[str, List[Optional[str]]], names, token) -> None:
+    """같은 음식(영문·한글 이름 어느 쪽이든 정규화해 같으면)의 보고를 한 목록에 모은다.
+    이름 별칭마다 키를 두되 모두 같은 목록 객체를 가리킨다. 별칭 = 받은 이름 그대로('사과'·'Apple')와
+    정규화한 이름('apple') — reports.get('Apple') 처럼 표시 이름으로 바로 찾는 호출(FHIR)도 그대로 맞는다."""
+    raw = [str(n).strip() for n in names if n and str(n).strip()]
+    keys = [k for k in dict.fromkeys(raw + [_norm_key(n) for n in raw]) if k]
+    if not keys:
+        return
+    lst: Optional[List[Optional[str]]] = None
+    for k in keys:
+        cur = out.get(k)
+        if cur is None or cur is lst:
+            continue
+        if lst is None:
+            lst = cur
+        else:                       # 두 별칭이 따로 쌓였던 목록 — 하나로 합친다
+            lst.extend(cur)
+            for kk, v in list(out.items()):
+                if v is cur:
+                    out[kk] = lst
+    if lst is None:
+        lst = []
+    for k in keys:
+        out[k] = lst
+    lst.append(token)
+
+
+def food_reports_lookup(reports: Dict[str, List[Optional[str]]], *names) -> List[Optional[str]]:
+    """food_severity_reports / food_scope_from_assessments 결과에서 그 음식(영문·한글 아무 이름)의 보고 목록."""
+    for n in names:
+        k = _norm_key(n)
+        if k and k in (reports or {}):
+            return reports[k]
+    return []
+
+
+# 판정 때 남기는 음식별 반응 근거(assessment.answers 의 키, JSON 문자열). 모양:
+#   {"foods": [{"names": [별칭…], "reports": [보고 값…]}], "unresolved": [버린 답의 심한 반응 기록…]}
+# 리포트·카드뉴스·서버(조리 안내 판단)는 문진 답 없이 이 값을 읽는다(food_scope_from_assessments).
+A_FOOD_EVIDENCE = "food_evidence"
+# 정리된 answers 의 예약 키 — sanitize_answers 가 '숨겨진 문항이라 버린 답'에 든 심한 반응을 여기에 남긴다.
+# 값: [{"key": "agn0", "question": 버린 문항 id, "value": "systemic"|"severe"|"anaphylaxis",
+#        "food": 음식 영문·검사명 또는 None, "food_ko": 한글명 또는 None}]
+A_UNRESOLVED_RISK = "_unresolved_risk"
+_RISK_TOKENS = ("systemic", "severe", "anaphylaxis")
+_RISK_LABEL_KO = {"systemic": "전신 반응", "severe": "심한 반응", "anaphylaxis": "아나필락시스"}
+_REPORT_TOKENS = frozenset({"oral", "severe", "systemic", "anaphylaxis", None})
+_MAX_RISKS = 40            # 클라이언트 기록 상한의 바닥값 — 실제 상한은 패널 크기에 맞춘다(_risk_room)
+_MAX_RISK_SCAN = 200       # 클라이언트 목록을 읽는 길이의 바닥값
+# 정규형만 받는다 — 'agn00'·'agn000' 은 agn0 이 아니다. \d 는 전각 '０' 같은 유니코드 숫자도 받고 int() 도 그것을
+# 읽어 'agn1０' 이 agn10 이 됐다(5차 검토). ASCII 숫자만 쓴다.
+_RISK_KEY = re.compile(r"agn(0|[1-9][0-9]{0,3})")
+
+
+def _bstr(x, limit: int = 120) -> bool:
+    """예약 키 기록의 칸 — 길이가 정해진 문자열인가. 목록·dict·숫자는 거른다(비교·in·int() 전에)."""
+    return isinstance(x, str) and 0 < len(x) <= limit
+
+
+def _risk_shape_ok(u) -> bool:
+    """미해결 위험 기록 한 건의 모양 — key·question·value 는 문자열, food·food_ko 는 문자열 또는 None."""
+    return (isinstance(u, dict) and _bstr(u.get("key"), 16) and _bstr(u.get("question"), 80)
+            and u.get("value") in _RISK_TOKENS
+            and all(u.get(k) is None or _bstr(u.get(k)) for k in ("food", "food_ko")))
+
+
+def _risk_sig(u) -> tuple:
+    """같은 기록인가 — (항원 번호, 문항, 값, 음식). 음식은 교차반응 문항에서 한 문항이 여러 음식을 가리켜서 넣는다."""
+    m = _RISK_KEY.fullmatch(u.get("key") or "")
+    return (int(m.group(1)) if m else -1, u.get("question"), u.get("value"),
+            _norm_key(u.get("food") or u.get("food_ko") or ""))
+
+
+def _scope_of_classified_food(a) -> Optional[str]:
+    """(예전 결과용) 판정이 끝난 '실제 주의' 음식 항원 한 건의 반응 범위. 판정 근거(A_FOOD_EVIDENCE)가 없는
+    결과에서만 쓴다. 부위 목록이 비었다고 '입·목 국소'로 보지 않는다 — 전신 반응 음식으로 고른 음식도 고른 증상이
+    입·목뿐이면 부위가 비어 있다(2026-12-12 3차 검토). 확실한 근거가 없으면 None(모름)."""
+    if a.severity == "anaphylaxis":
+        return "anaphylaxis"
+    if a.symptom_sites:                       # 입·목 밖의 부위가 있다
+        return "systemic"
+    if a.severity == "severe":
+        return "severe"
+    return None
+
+
+def _evidence_of(a) -> Optional[Dict[str, Any]]:
+    raw = (getattr(a, "answers", None) or {}).get(A_FOOD_EVIDENCE)
+    if not raw:
+        return None
+    try:
+        ev = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return ev if isinstance(ev, dict) else None
+
+
+def _same_food(u: Dict[str, Any], a) -> bool:
+    mine = {_norm_key(a.allergen_name), _norm_key(a.korean_name)} - {""}
+    return bool(mine & ({_norm_key(u.get("food")), _norm_key(u.get("food_ko"))} - {""}))
+
+
+def unresolved_food_risks(assessments) -> List[Dict[str, Any]]:
+    """판정 결과에 남은 '버린 답에 있던 심한 반응' 기록(A_UNRESOLVED_RISK 와 같은 모양) — 중복 없이."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for a in assessments or []:
+        for u in (_evidence_of(a) or {}).get("unresolved") or []:
+            if not _risk_shape_ok(u):
+                continue
+            sig = (_norm_key(u.get("food") or u.get("food_ko")), u.get("value"),
+                   "" if (u.get("food") or u.get("food_ko")) else u.get("key"))
+            if sig not in seen:
+                seen.add(sig)
+                out.append(u)
+    return out
+
+
+def unresolved_risk_sentence_ko(entries) -> str:
+    """버린 답의 심한 반응 기록을 알리는 한 문장 — 판정 근거·리포트·두 카드뉴스가 같은 문장을 쓴다."""
+    worst: Dict[str, str] = {}            # 음식마다 가장 심한 기록 하나만 적는다
+    for u in entries or []:
+        v = u.get("value") if u.get("value") in _RISK_TOKENS else "severe"
+        food = u.get("food_ko") or u.get("food") or ""
+        if _RISK_TOKENS.index(v) >= _RISK_TOKENS.index(worst.get(food, "systemic")):
+            worst[food] = v
+    parts = [f"{food} {_RISK_LABEL_KO[v]}" if food else f"교차반응 음식의 {_RISK_LABEL_KO[v]}"
+             for food, v in worst.items()]
+    if not parts:
+        return ""
+    return (f"이전 답변에 {', '.join(parts)}{josa(parts[-1], '이가')} 적혀 있었지만 지금 답과 맞지 않아 판정에 쓰지 "
+            f"않았습니다. 그 반응이 있었는지 진료에서 꼭 확인하세요.")
+
+
+def food_scope_from_assessments(assessments) -> Dict[str, List[Optional[str]]]:
+    """판정이 끝난 결과만으로 음식별 반응 보고를 모은다(문진 답이 없는 리포트·카드뉴스·서버용).
+    classify 가 남긴 근거(assessment.answers[A_FOOD_EVIDENCE])를 그대로 읽는다 — 교차반응 범위, 같은 음식의 직접
+    문항, 버린 답의 심한 반응(None). 값은 food_severity_reports 와 같은 보고 값이다.
+    예전에는 판정 결과(부위 목록·중증도)에서 범위를 되짚어, 전신 반응 음식으로 고른 사과도 '입·목'이 됐다(3차 검토).
+    근거가 없는 예전 결과만 아래의 되짚기를 쓰고, 그때도 '입·목 국소'는 추정하지 않는다."""
+    out: Dict[str, List[Optional[str]]] = {}
+    evs = [ev for ev in (_evidence_of(a) for a in assessments or []) if ev is not None]
+    if evs:
+        for ev in evs:
+            for f in ev.get("foods") or []:
+                names = [n for n in ((f or {}).get("names") or []) if isinstance(n, str) and n]
+                if not names or food_reports_lookup(out, *names):
+                    continue          # 같은 음식이 여러 항원에 남았다 — 판정 때 이미 모은 같은 목록이다
+                for t in (f.get("reports") or []):
+                    if t in _REPORT_TOKENS:
+                        _add_food_report(out, names, t)
+        for u in unresolved_food_risks(assessments):
+            if u.get("food") or u.get("food_ko"):
+                _add_food_report(out, (u.get("food"), u.get("food_ko")), None)
+        return out
+    for a in assessments or []:
+        for f in (getattr(a, "oas_foods", None) or []) + (getattr(a, "crossreact_confirmed", None) or []):
+            _add_food_report(out, (f,), getattr(a, "crossreact_severity", None))
+        if _cat(a) == "food" and a.relevance == ClinicalRelevance.CLINICALLY_RELEVANT:
+            _add_food_report(out, (a.allergen_name, a.korean_name), _scope_of_classified_food(a))
+    return out
+
+
+def _cond_met(cond, answers) -> bool:
+    """문항 열림 조건 하나 — web/app.js condMet 과 같은 뜻(답이 없으면 열리지 않는다)."""
+    a = answers.get(cond.get("question"))
+    if "equals" in cond:
+        return a == cond["equals"]
+    if "any" in cond:
+        return isinstance(a, str) and a in cond["any"]
+    if "includes_any" in cond:
+        return isinstance(a, list) and any(x in cond["includes_any"] for x in a)
+    return True
+
+
+def _systemic_picks(answers) -> List[str]:
+    """'전신 반응을 일으킨 음식' 선택. 이 문항은 '음식 전신 반응 있음'(예)일 때만 열린다 — 그 답이 아니거나
+    없으면 남아 있던 선택은 숨겨진 답이므로 읽지 않는다(sanitize_answers 를 거치지 않은 직접 호출 대비)."""
+    if answers.get(Q_FOOD_SYSTEMIC) != YES:
+        return []
+    return _multi(answers.get(Q_FOOD_SYSTEMIC_FOODS))
 
 # 증상 중증도 (단일)
 SEVERITY_OPTIONS = [
@@ -448,16 +642,34 @@ class QuestionnaireEngine:
         if has_pollen:
             seen_groups = set()
             pollen_qs = []
+            abroad = self._abroad(screening)
             for c in ("pollen_tree", "pollen_grass", "pollen_weed"):
                 if c in cats and c not in seen_groups:
                     seen_groups.add(c)
                     g = POLLEN_GROUPS[c]
                     applies = [_key(i) for i, a in enumerate(assessments) if _cat(a) == c]
+                    title, help_text, season_ko = g["question"], f"{g['label']} · {g['season_ko']}", g["season_ko"]
+                    if abroad is not None:
+                        # 한국 밖 거주자에게 한국 달(예: 잡초 8~10월)을 묻지 않는다 — 거주 지역 달력으로 묻고,
+                        # 지역 달력이 없으면 달을 빼고 묻는다(classify 도 같은 달력으로 판정한다).
+                        from services.pollen_forecast_service import TYPE_LABEL_KO, CATEGORY_TO_TYPE
+                        type_ko = TYPE_LABEL_KO[CATEGORY_TO_TYPE[c]]
+                        regional = self._regional_pollen_season(c, abroad)
+                        if regional:
+                            season_ko = regional.get("label_ko") or "·".join(f"{m}월" for m in regional["months"])
+                            title = (f"사시는 지역의 {type_ko} 꽃가루 시기인 {season_ko}에 코·눈 증상(재채기·콧물·"
+                                     f"코막힘·눈 가려움)이 뚜렷하게 심해지나요?")
+                            help_text = f"{type_ko} 꽃가루 · {regional.get('region_label_ko') or '거주 지역'} {season_ko}"
+                        else:
+                            season_ko = f"{type_ko} 꽃가루 시기"
+                            title = (f"사시는 지역에서 {type_ko} 꽃가루가 날리는 시기에 코·눈 증상(재채기·콧물·"
+                                     f"코막힘·눈 가려움)이 뚜렷하게 심해지나요?")
+                            help_text = f"{type_ko} 꽃가루 · 거주 지역의 시기 자료 없음"
                     pollen_qs.append({
                         "id": QP_POLLEN + g["group"],
                         "type": "single",
-                        "title": g["question"],
-                        "help": f"{g['label']} · {g['season_ko']}",
+                        "title": title,
+                        "help": help_text,
                         "options": YNU,
                         "applies_to": applies,
                     })
@@ -465,7 +677,7 @@ class QuestionnaireEngine:
                     pollen_qs.append(_severity_question(
                         QP_SEVERITY + "pollen_" + g["group"], applies,
                         {"reveal_if": {"question": QP_POLLEN + g["group"], "any": [YES]}},
-                        title=f"{g['season_ko']} 증상이 있을 때, 가장 심했던 정도는?"))
+                        title=f"{season_ko} 증상이 있을 때, 가장 심했던 정도는?"))
             sections.append({
                 "id": "pollen",
                 "title": "꽃가루 시즌 증상",
@@ -889,7 +1101,8 @@ class QuestionnaireEngine:
             label = {c["name"]: (c["korean"] or c["name"]) for c in sp["cands"]}
             for en in g["selected"]:
                 out.append({"en": en, "ko": label.get(en, en),
-                            "pollens": [sp["label"]], "severity": g["severity"]})
+                            "pollens": [sp["label"]], "severity": g["severity"],
+                            "severity_known": g["severity_known"]})
         return out
 
     def _symptom_reveal_conds(self, a, key, assessments):
@@ -1123,11 +1336,61 @@ class QuestionnaireEngine:
             if not sel:
                 continue
             sev = answers.get(QP_CROSSREACT_SEV + _key(sp["lead_i"]))
-            # 전신 음식반응 게이트에서 전신/아나필락시스로 답했으면 승격
-            if not isinstance(sev, str) or sev not in ("oral", "systemic", "anaphylaxis"):
-                sev = "oral"
-            out.append({"spec": sp, "selected": sel, "severity": sev})
+            # 증상 범위에 답하지 않았으면 severity 는 예전처럼 'oral' 로 두되(FHIR 소비자 호환),
+            # severity_known=False 로 '모름'을 남긴다 — '익히면 괜찮다' 같은 안심 문장은 이 값을 본다.
+            known = isinstance(sev, str) and sev in CROSSREACT_SEVERITIES
+            out.append({"spec": sp, "selected": sel, "severity": sev if known else "oral",
+                        "severity_known": known})
         return out
+
+    def food_severity_reports(self, assessments, answers) -> Dict[str, List[Optional[str]]]:
+        """음식별 반응 보고 — 교차반응 문항과, 그 음식이 검사 항원일 때의 직접 문항을 함께 모은다.
+
+        키: 음식의 별칭 — 표시 이름 그대로('사과', 'Apple')와 정규화한 이름('apple'). 한 음식의 별칭은 모두 같은
+        목록 객체를 가리킨다. reports.get('사과') 도, food_reports_lookup(reports, 영문, 한글) 도 된다.
+        값: 보고마다 하나 — oral / severe(입·목 증상이었지만 중증) / systemic / anaphylaxis / None(범위 모름).
+        예) 자작나무 문항에서 사과(입·목) + 검사 항원 사과에 아나필락시스 → ['oral', 'anaphylaxis'].
+        예전에는 교차반응 문항만 봐서, 직접 아나필락시스가 있던 사과에 '익히면 대개 괜찮다'가 붙었다(2026-12-12 검토)."""
+        out: Dict[str, List[Optional[str]]] = {}
+        for g in self._group_selected(assessments, answers):
+            label = {c["name"]: (c["korean"] or c["name"]) for c in g["spec"]["cands"]}
+            for en in g["selected"]:
+                _add_food_report(out, (en, label.get(en, en)), g["severity"] if g["severity_known"] else None)
+        for i, a in enumerate(assessments or []):
+            if _cat(a) != "food":
+                continue
+            reported, token = self._direct_food_report(_key(i), answers)
+            if reported:
+                _add_food_report(out, (a.allergen_name, a.korean_name), token)
+        # 숨겨진 문항이라 버린 답에 심한 반응이 있었던 음식 — 확정하지 않지만 '범위 모름'(None)으로 남겨
+        # 어디서도 '익히면 괜찮다'가 나오지 않게 한다(3차 검토)
+        for u in self._unresolved(assessments, answers):
+            if u.get("food") or u.get("food_ko"):
+                _add_food_report(out, (u.get("food"), u.get("food_ko")), None)
+        return out
+
+    def _unresolved(self, assessments, answers) -> List[Dict[str, Any]]:
+        """버린 답의 심한 반응 기록 — 정리된 answers 의 예약 키가 있으면 그것, 없으면(정리 전 답을 넘긴 직접 호출)
+        판정 때 남긴 근거. 정리된 목록은 패널 크기만큼 길 수 있어 그만큼 읽는다(앞의 것만 읽으면 뒤 음식이 빠진다)."""
+        if isinstance(answers, dict) and A_UNRESOLVED_RISK in answers:
+            raw = answers.get(A_UNRESOLVED_RISK)
+            if not isinstance(raw, list):
+                return []
+            return [u for u in raw[:2 * self._risk_room(assessments)] if _risk_shape_ok(u)]
+        return unresolved_food_risks(assessments)
+
+    def _direct_food_report(self, key, answers) -> Tuple[bool, Optional[str]]:
+        """검사 항원인 음식 한 건의 직접 문항 답 → (반응 보고가 있는가, 보고 값)."""
+        syms = set(_multi(answers.get(QP_FOOD_SYMPTOMS + key)))
+        shell = answers.get(QP_SHELLFISH + key)
+        sev = self._pick_severity(answers, QP_SEVERITY + key, QP_FOOD_SYSTEMIC_SEV + key)
+        if "anaphylaxis" in syms or sev == "anaphylaxis":
+            return True, "anaphylaxis"
+        if syms & {"skin", "gi", "breathing"} or shell == "systemic" or key in _systemic_picks(answers):
+            return True, "systemic"
+        if "oral" in syms or shell == "oral":
+            return True, "severe" if sev == "severe" else "oral"
+        return False, None
 
     def component_crossreact_items(self, assessments, answers):
         """교차반응 문항에서 '증상 있음'으로 선택된 음식을 FHIR 매핑용 항목으로 반환(비-꽃가루).
@@ -1137,41 +1400,68 @@ class QuestionnaireEngine:
             svc = get_crossreactivity_service()
         except Exception:
             return []
-        items, seen = [], set()
+        items = []
         for g in self._group_selected(assessments, answers):
             sp = g["spec"]
             if sp["is_pollen"]:
                 continue  # 꽃가루는 OAS(source=pollen)로 별도 처리
             label = {c["name"]: (c["korean"] or c["name"]) for c in sp["cands"]}
             for en in g["selected"]:
-                key = en.lower()
-                if key in seen:
-                    continue
-                seen.add(key)
                 rec = svc.find(en)
                 ko = label.get(en) or (rec.get("korean_name") if rec else None) or en
                 items.append({"en": en, "ko": ko, "source": "component",
-                              "severity": g["severity"], "pollens": [], "trigger": sp["label"]})
-        return items
+                              "severity": g["severity"], "severity_known": g["severity_known"],
+                              "pollens": [], "trigger": sp["label"]})
+        return self._merge_food_items(items)
+
+    @staticmethod
+    def _merge_food_items(items):
+        """같은 음식(정규화한 영문, 없으면 한글 이름)은 한 항목으로 합친다.
+
+        예전에는 먼저 나온 항목을 남기고 뒤의 것을 버려, 자작나무(입·목)·참나무(아나필락시스)가 같은 사과를
+        고르면 FHIR 의 사과가 '경증·low' 가 됐다 — 항원 순서를 바꾸면 '중증·high'(2026-12-12 검토).
+        이제 보고된 것 가운데 가장 심한 범위를 쓰고, 원인 항원(pollens·triggers)은 모두 남긴다.
+        항목의 모양(en, ko, source, severity, pollens, trigger)은 그대로다 — triggers·severity_known 만 더한다."""
+        merged: Dict[str, Dict[str, Any]] = {}
+        for it in items:
+            k = _norm_key(it.get("en")) or _norm_key(it.get("ko"))
+            trig = [t for t in ([it.get("trigger")] if it.get("trigger") else []) + list(it.get("pollens") or [])]
+            cur = merged.get(k)
+            if cur is None:
+                merged[k] = {**it, "pollens": list(it.get("pollens") or []), "triggers": trig,
+                             "severity_known": bool(it.get("severity_known"))}
+                continue
+            for p in it.get("pollens") or []:
+                if p not in cur["pollens"]:
+                    cur["pollens"].append(p)
+            for t in trig:
+                if t not in cur["triggers"]:
+                    cur["triggers"].append(t)
+            if it.get("severity_known"):
+                if not cur["severity_known"] or _CR_RANK.get(it.get("severity"), 0) > _CR_RANK.get(cur["severity"], 0):
+                    cur["severity"] = it["severity"]
+                cur["severity_known"] = True
+        return list(merged.values())
 
     def crossreactive_food_items(self, assessments, answers):
         """FHIR 매핑용 교차반응 음식 통합 목록 (꽃가루 OAS + 성분 교차반응).
-        severity 는 항원(그룹)별 교차반응 증상범위 문항(A3)에서 직접 받는다."""
-        items = []
-        seen = set()
-        for f in self.oas_selected_foods(assessments, answers):
-            k = (_norm_key(f.get("en")), _norm_key(f.get("ko")))
-            if k in seen:
-                continue
-            seen.add(k)
-            items.append({**f, "source": "pollen"})
-        for it in self.component_crossreact_items(assessments, answers):
-            k = (_norm_key(it.get("en")), _norm_key(it.get("ko")))
-            if k in seen:
-                continue
-            seen.add(k)
-            items.append(it)
-        return items
+        severity 는 항원(그룹)별 교차반응 증상범위 문항(A3)에서 직접 받고, 같은 음식은 가장 심한 범위로 합친다."""
+        items = [{**f, "source": "pollen"} for f in self.oas_selected_foods(assessments, answers)]
+        items += self.component_crossreact_items(assessments, answers)
+        merged = self._merge_food_items(items)
+        # 같은 음식의 직접 반응까지 모은 보고 — FHIR 노트의 '익히면 완화' 문장은 cooking_reassurance 가 True 일 때만
+        reports = self.food_severity_reports(assessments, answers)
+        risks = self._unresolved(assessments, answers)
+        for it in merged:
+            it["reports"] = list(food_reports_lookup(reports, it.get("en"), it.get("ko")))
+            it["cooking_reassurance"] = oral_only(it["reports"])
+            # 버린 답에 이 음식의 심한 반응이 있으면 '입·목 국소'(FHIR mild·low)로 적지 않는다 — 범위 모름(5차 검토).
+            # 전신·아나필락시스는 그대로 둔다.
+            names = {_norm_key(it.get("en")), _norm_key(it.get("ko"))} - {""}
+            if it.get("severity") == "oral" and any(
+                    names & ({_norm_key(u.get("food")), _norm_key(u.get("food_ko"))} - {""}) for u in risks):
+                it["severity_known"] = False
+        return merged
 
     def _prefill(
         self, assessments: List[AllergenAssessment], screening: Optional[ScreeningProfile]
@@ -1268,7 +1558,9 @@ class QuestionnaireEngine:
                 specs[q["id"]] = {
                     "type": q.get("type") or "single",
                     "values": [o["value"] for o in opts],
-                    "exclusive": {o["value"] for o in opts if o.get("exclusive") is True}}
+                    "exclusive": {o["value"] for o in opts if o.get("exclusive") is True},
+                    # 이 문항이 열리는 조건(하나라도 맞으면 보인다) — 웹 condMet 과 같은 뜻
+                    "reveal": list(q.get("reveal_if_any") or ([q["reveal_if"]] if q.get("reveal_if") else []))}
         for qid, spec in specs.items():
             # 예전 문진의 동물 접촉 답(yes=키우거나 자주 접촉 / no=거의 접촉 없음)은 계속 읽는다
             if qid.startswith(QP_ANIMAL_CONTACT):
@@ -1303,6 +1595,8 @@ class QuestionnaireEngine:
                 ignored.append({"id": str(qid)[:80], "reason": reason, "dropped": dropped})
 
         for qid, raw in answers.items():
+            if qid == A_UNRESOLVED_RISK:
+                continue          # 예약 키 — 아래에서 따로 검증한다
             spec = specs.get(qid) if isinstance(qid, str) else None
             if spec is None:
                 note(qid, "unknown_question")
@@ -1328,7 +1622,174 @@ class QuestionnaireEngine:
                 clean[qid] = kept[0]
             if len(items) > len(kept):
                 note(qid, "invalid_value", len(items) - len(kept))
+
+        # 후속 문항: 지금 열림 조건이 맞지 않아 숨겨진 문항의 답은 버린다(hidden_followup).
+        # 예) '음식 전신 반응 없음'으로 바꿨는데 예전에 고른 '전신 반응 음식: 달걀'이 남아 달걀이 아나필락시스로
+        # 확정됐다(2026-12-12 검토). 부모 문항에 답이 없을 때도 웹 condMet 처럼 '닫힘'으로 본다 — 화면에서는
+        # 보일 수 없던 문항의 답이다. 숨긴 문항이 다시 다른 문항의 부모일 수 있어, 더 지울 것이 없을 때까지 되풀이한다.
+        before = dict(clean)
+        changed = True
+        while changed:
+            changed = False
+            for qid in list(clean):
+                conds = specs[qid].get("reveal") or []
+                if not conds or any(_cond_met(c, clean) for c in conds):
+                    continue
+                n = clean.pop(qid)
+                note(qid, "hidden_followup", len(n) if isinstance(n, list) else 1)
+                changed = True
+        # 버린 답에 전신·심한 반응·아나필락시스가 있었으면 확정하지는 않되 '미해결 위험'으로 남긴다(A_UNRESOLVED_RISK).
+        # 예) 사과 입·목 증상 + (부모 답 없이) '전신 반응 음식: 사과, 아나필락시스' → 예전에는 버린 뒤 사과가 경증·
+        # '가열 시 줄어듭니다'가 됐다(2026-12-12 3차 검토). 이제 그 음식에는 안심 문장을 쓰지 않고 진료 확인을 적는다.
+        dropped = {q: v for q, v in before.items() if q not in clean}
+        # 서버가 버린 답에서 찾은 기록을 먼저, 자르지 않고 둔다. 클라이언트가 보낸 기록(앞선 정리의 결과)은 그 뒤에
+        # _MAX_RISKS 까지만 — 예전에는 클라이언트 기록이 앞에 와서 쓰레기 40건이 진짜 아나필락시스 기록을 밀어냈다(4차).
+        # 클라이언트 상한은 이 패널에서 서버가 만들 수 있는 기록 수 이상이다(_risk_room). server.py 가 정리한 답을
+        # classify 가 한 번 더 정리하면 첫 정리의 서버 기록이 클라이언트 기록으로 다시 들어오는데, 그 기록을 자르지
+        # 않기 위해서다(5차: 음식 21개면 42건 — 40건 상한이 사과의 아나필락시스 기록을 잘랐다).
+        room = self._risk_room(result.assessments)
+        uniq: List[Dict[str, Any]] = []
+        seen = set()
+        n_client = 0
+        for origin, records in (("server", self._risks_from_dropped(result, before, dropped)),
+                                ("client", self._valid_risks(result, specs, answers.get(A_UNRESOLVED_RISK),
+                                                             scan=2 * room))):
+            for u in records:
+                sig = _risk_sig(u)
+                if sig in seen:
+                    continue
+                if origin == "client":
+                    if n_client >= room:
+                        break
+                    n_client += 1
+                seen.add(sig)
+                uniq.append(u)
+        if uniq:
+            clean[A_UNRESOLVED_RISK] = uniq
         return clean, ignored
+
+    def _risk_room(self, assessments) -> int:
+        """이 패널에서 _risks_from_dropped 가 만들 수 있는 기록 수의 상한(바닥 _MAX_RISKS).
+        음식 행마다 전신 반응 음식 선택·전신 반응 중증도·중증도·증상(또는 갑각류 반응) 문항이 한 건씩(4건),
+        교차반응 묶음마다 고른 후보 수만큼(고른 것이 없으면 1건)."""
+        n_food = sum(1 for a in assessments or [] if _cat(a) == "food")
+        cross = sum(max(1, len(sp["cands"])) for sp in self._crossreact_specs(assessments or []))
+        return max(_MAX_RISKS, 4 * n_food + cross)
+
+    @staticmethod
+    def _risk_family(question: str, key: str):
+        """기록의 문항이 그 항원(key)의 문항인가 → (음식을 정하는 방법, 받을 값). 아니면 None.
+        'row' = 그 항원 자신이 음식, 'cross' = 그 항원의 교차반응 후보 음식. 값은 _risks_from_dropped 가 만드는 것만."""
+        if question == Q_FOOD_SYSTEMIC_FOODS:
+            return "row", {"systemic"}
+        for prefix, kind, allowed in ((QP_FOOD_SYSTEMIC_SEV, "row", set(_RISK_TOKENS)),
+                                      (QP_SEVERITY, "row", {"severe", "anaphylaxis"}),
+                                      (QP_FOOD_SYMPTOMS, "row", {"systemic", "anaphylaxis"}),
+                                      (QP_SHELLFISH, "row", {"systemic", "anaphylaxis"}),
+                                      (QP_CROSSREACT_SEV, "cross", {"systemic", "anaphylaxis"})):
+            if question == prefix + key:
+                return kind, allowed
+        return None
+
+    def _valid_risks(self, result, specs, raw, scan: int = _MAX_RISK_SCAN) -> List[Dict[str, Any]]:
+        """들어온 예약 키(앞선 정리의 결과)를 검증해 서버의 정규 기록으로 다시 만든다. 리포트 문장에 들어가므로
+        이 환자의 항원·문항·음식만 받고, 무엇이 와도 예외를 내지 않는다(모양이 틀린 기록은 조용히 버린다).
+          - 모든 칸은 길이가 정해진 문자열(음식은 None 도 됨) — 목록·dict 가 와도 비교 전에 거른다(4차: 500)
+          - key 는 정규형 agnN 만('agn00' 거부), 문항은 그 항원의 문항이어야 한다
+          - 음식은 그 문항이 실제로 가리키는 음식이어야 한다 — 그 항원 자신, 또는 그 항원의 교차반응 후보(4차:
+            다른 항원 문항에 '사과'를 붙여 먹어도 괜찮은 사과를 판정 보류로 만들 수 있었다)"""
+        if not isinstance(raw, list):
+            return []
+        assessments = result.assessments
+        cands_by_key = None
+        out = []
+        for u in raw[:max(scan, _MAX_RISK_SCAN)]:
+            if not _risk_shape_ok(u):
+                continue
+            key, q, v, f, fk = (u.get(x) for x in ("key", "question", "value", "food", "food_ko"))
+            m = _RISK_KEY.fullmatch(key)
+            if not m or int(m.group(1)) >= len(assessments) or q not in specs:
+                continue
+            fam = self._risk_family(q, key)
+            if fam is None or v not in fam[1]:
+                continue
+            given = {_norm_key(f or ""), _norm_key(fk or "")} - {""}
+            if fam[0] == "row":
+                # 행은 key 의 번호로 정하고, 적힌 이름은 그 행의 영문 또는 한글 이름이어야 한다. 이름이 하나도 없는
+                # 행이면 이름 없는 기록을 받는다 — 서버가 만든 기록은 두 번째 정리에서 늘 살아남아야 한다(6차 검토).
+                a = assessments[int(m.group(1))]
+                names = {_norm_key(a.allergen_name), _norm_key(a.korean_name)} - {""}
+                if _cat(a) != "food" or not given <= names or (names and not given):
+                    continue
+                out.append({"key": key, "question": q, "value": v,
+                            "food": a.allergen_name or None, "food_ko": a.korean_name or None})
+            else:
+                if cands_by_key is None:
+                    cands_by_key = {_key(sp["lead_i"]): sp["cands"] for sp in self._crossreact_specs(assessments)}
+                if not given:
+                    out.append({"key": key, "question": q, "value": v, "food": None, "food_ko": None})
+                    continue
+                hit = next((c for c in cands_by_key.get(key) or []
+                            if given <= ({_norm_key(c.get("name")), _norm_key(c.get("korean"))} - {""})), None)
+                if hit is not None:
+                    out.append({"key": key, "question": q, "value": v, "food": hit["name"],
+                                "food_ko": hit.get("korean") or hit["name"]})
+        return out
+
+    def _risks_from_dropped(self, result, before, dropped) -> List[Dict[str, Any]]:
+        """숨겨진 문항이라 버린 답 가운데 음식의 전신·심한 반응·아나필락시스 근거."""
+        assessments = result.assessments
+        out: List[Dict[str, Any]] = []
+
+        def food_of(k):
+            m = _RISK_KEY.fullmatch(k or "")
+            if not m or int(m.group(1)) >= len(assessments):
+                return None
+            a = assessments[int(m.group(1))]
+            return a if _cat(a) == "food" else None
+
+        def add(key, q, v, food=None, food_ko=None):
+            # 행은 key(agnN)로 정한다. 이름은 표시용 — 빈 이름('')은 None 으로 둔다. 한글 이름만 있는 행
+            # (allergen_name='')의 기록이 두 번째 정리의 모양 검사에서 사라졌다(6차 검토).
+            out.append({"key": key, "question": q, "value": v, "food": food or None, "food_ko": food_ko or None})
+
+        cands_by_key = None
+        for q, v in dropped.items():
+            if q == Q_FOOD_SYSTEMIC_FOODS:
+                for k in _multi(v):
+                    a = food_of(k)
+                    if a is not None:
+                        add(k, q, "systemic", a.allergen_name, a.korean_name)
+            elif q.startswith(QP_FOOD_SYSTEMIC_SEV):
+                k = q[len(QP_FOOD_SYSTEMIC_SEV):]
+                a = food_of(k)
+                if a is not None:
+                    add(k, q, v if v in ("severe", "anaphylaxis") else "systemic", a.allergen_name, a.korean_name)
+            elif q.startswith(QP_SEVERITY) and v in ("severe", "anaphylaxis"):
+                k = q[len(QP_SEVERITY):]
+                a = food_of(k)
+                if a is not None:
+                    add(k, q, v, a.allergen_name, a.korean_name)
+            elif q.startswith(QP_FOOD_SYMPTOMS) or q.startswith(QP_SHELLFISH):
+                k = q.split("__", 1)[1]
+                a = food_of(k)
+                syms = set(_multi(v))
+                tok = ("anaphylaxis" if "anaphylaxis" in syms else
+                       "systemic" if syms & {"skin", "gi", "breathing", "systemic"} else None)
+                if a is not None and tok:
+                    add(k, q, tok, a.allergen_name, a.korean_name)
+            elif q.startswith(QP_CROSSREACT_SEV) and v in ("systemic", "anaphylaxis"):
+                k = q[len(QP_CROSSREACT_SEV):]
+                if cands_by_key is None:
+                    cands_by_key = {_key(sp["lead_i"]): sp["cands"] for sp in self._crossreact_specs(assessments)}
+                cands = cands_by_key.get(k) or []
+                label = {c["name"]: (c.get("korean") or c["name"]) for c in cands}
+                picks = self._picked(before, QP_CROSSREACT + k, cands)
+                for en in picks:
+                    add(k, q, v, en, label.get(en))
+                if not picks:
+                    add(k, q, v)
+        return out
 
     def exclusive_values(self, result, screening=None) -> Dict[str, set]:
         """다중 선택 질문 id → 배타 선택지 값 집합(문진을 만들어 `exclusive` 플래그에서 읽는다)."""
@@ -1341,7 +1802,12 @@ class QuestionnaireEngine:
         answers: Dict[str, Any],
         screening: Optional[ScreeningProfile] = None,
     ) -> RelevanceAssessmentResult:
+        # 같은 결과를 다시 판정하면 앞선 판정의 음식 근거를 버리고 새로 남긴다
+        for a in result.assessments:
+            if a.answers:
+                a.answers.pop(A_FOOD_EVIDENCE, None)
         answers = self.normalize_answers(result, answers, screening)
+        unresolved = [u for u in (answers.get(A_UNRESOLVED_RISK) or []) if isinstance(u, dict)]
         apply_answers_to_screening(screening, answers)
         organs = list(getattr(screening, "organ_systems", None) or [])
         pattern = answers.get(Q_PATTERN)
@@ -1365,6 +1831,9 @@ class QuestionnaireEngine:
         for f in self.oas_selected_foods(result.assessments, answers):
             for p in f.get("pollens", []):
                 oas_by_pollen.setdefault(p, []).append(f["ko"])
+        # 음식별 교차반응 범위 — 같은 음식이 다른 꽃가루 문항에서 더 심하게 보고됐을 수 있다(CLIN-05)
+        food_reports = self.food_severity_reports(result.assessments, answers)
+        abroad = self._abroad(screening)
 
         ks = get_knowledge_service()
         for i, a in enumerate(result.assessments):
@@ -1372,7 +1841,8 @@ class QuestionnaireEngine:
             if cat in POLLEN_GROUPS:
                 oas_foods_here = oas_by_pollen.get(_name(a), [])
                 a.oas_foods = oas_foods_here  # 결과카드/리포트/카드뉴스/FHIR 로 전파
-                self._classify_pollen(a, cat, answers, worse_months, oas, oas_foods_here, organs)
+                self._classify_pollen(a, cat, answers, worse_months, oas, oas_foods_here, organs,
+                                      food_reports=food_reports, abroad=abroad)
             elif cat == "mite":
                 self._classify_indoor(a, "mite", indoor_timing, indoor_away, mite_dust, pattern, answers,
                                       organs)
@@ -1388,9 +1858,11 @@ class QuestionnaireEngine:
                 self._classify_venom(a, answers)
             elif cat == "food":
                 if ks.is_shellfish(a.allergen_name, a.korean_name):
-                    self._classify_shellfish(a, _key(i), answers, has_mite="mite" in [_cat(x) for x in result.assessments])
+                    self._classify_shellfish(a, _key(i), answers, has_mite="mite" in [_cat(x) for x in result.assessments],
+                                             unresolved=unresolved)
                 else:
-                    self._classify_food_symptoms(a, _key(i), answers, food_systemic)
+                    self._classify_food_symptoms(a, _key(i), answers, food_systemic, food_reports=food_reports,
+                                                 unresolved=unresolved)
             elif cat == "drug":
                 self._classify_drug(a, _key(i), answers, screening)
             else:
@@ -1398,6 +1870,8 @@ class QuestionnaireEngine:
         # 성분 교차반응을 confirmed(증상 확인) / risk(가능성)로 나눠 각 유발 항원에 전파
         self._populate_crossreact(result.assessments, answers)
         self._apply_drug_class_notes(result.assessments, screening)
+        self._note_unresolved(result.assessments, unresolved)
+        self._persist_food_evidence(result.assessments, food_reports, unresolved)
         # 판정을 미룬 항목의 '확인 포인트' — 이 환자의 문진에서 아직 답이 없는 문항만
         open_q = self._open_questions(result, answers, screening)
         for i, a in enumerate(result.assessments):
@@ -1460,6 +1934,46 @@ class QuestionnaireEngine:
                 f"약을 스스로 끊거나 다시 쓰지 말고, 어떻게 할지는 진료에서 정합니다."
                 + self._drug_history_sentence(screening))
 
+    @staticmethod
+    def _unresolved_for(i, a, unresolved) -> List[Dict[str, Any]]:
+        """이 항원에 딸린 미해결 위험 — 그 문항의 항원이거나(교차반응 문항의 꽃가루 등), 그 음식 자신."""
+        return [u for u in unresolved or []
+                if u.get("key") == _key(i) or (_cat(a) == "food" and _same_food(u, a))]
+
+    def _note_unresolved(self, assessments, unresolved):
+        """버린 답의 심한 반응을 판정 근거에 한 문장으로 적는다. 그 음식 자신이 '먹어도 괜찮다'(감작만)로 판정됐으면
+        두 답이 어긋나므로 판정을 보류한다 — 감작만 판정의 '식이 제한은 해롭다'는 안심이 되기 때문이다."""
+        for i, a in enumerate(assessments):
+            mine = self._unresolved_for(i, a, unresolved)
+            if not mine:
+                continue
+            if _cat(a) == "food" and a.relevance == ClinicalRelevance.SENSITIZED_ONLY and \
+                    any(_same_food(u, a) for u in mine):
+                name = _name(a)
+                a.relevance = ClinicalRelevance.INDETERMINATE
+                a.rationale_ko = (f"지금 답으로는 {name}{josa(name, '을를')} 먹어도 증상이 없다고 하셨지만 이전 답과 "
+                                  f"맞지 않아 판정을 보류합니다.")
+            a.rationale_ko = f"{a.rationale_ko or ''} {unresolved_risk_sentence_ko(mine)}".strip()
+
+    def _persist_food_evidence(self, assessments, food_reports, unresolved):
+        """판정에 쓴 음식별 반응 근거를 각 항원에 남긴다(assessment.answers[A_FOOD_EVIDENCE], JSON 문자열).
+        리포트·카드뉴스·서버는 문진 답 없이 이 근거를 읽는다(food_scope_from_assessments)."""
+        for i, a in enumerate(assessments):
+            targets = [(f,) for f in (a.oas_foods or []) + (a.crossreact_confirmed or [])]
+            if _cat(a) == "food":
+                targets.append((a.allergen_name, a.korean_name))
+            foods = []
+            for names in targets:
+                lst = food_reports_lookup(food_reports, *names)
+                if not lst:
+                    continue
+                aliases = [k for k, v in food_reports.items() if v is lst] or [n for n in names if n]
+                foods.append({"names": aliases, "reports": list(lst)})
+            ev = {"foods": foods, "unresolved": self._unresolved_for(i, a, unresolved)}
+            if a.answers is None:
+                a.answers = {}
+            a.answers[A_FOOD_EVIDENCE] = json.dumps(ev, ensure_ascii=False)
+
     def _populate_crossreact(self, assessments, answers):
         """양성 항원별로 교차반응 후보를 confirmed/risk 로 분류해 assessment 에 기록.
         confirmed = QP_CROSSREACT 에서 증상 보고한 음식, risk = 나머지 후보(가능성만)."""
@@ -1492,8 +2006,10 @@ class QuestionnaireEngine:
                     a.crossreact_confirmed = [x for x in confirmed if x not in oas_ko]
                     a.crossreact_risk = [x for x in risk if x not in oas_ko]
                     if confirmed or oas_ko:
-                        a.crossreact_severity = cr_sev if isinstance(cr_sev, str) and cr_sev in (
-                            "oral", "systemic", "anaphylaxis") else "oral"
+                        # 증상 범위에 답하지 않았으면 None(모름) — 예전에는 'oral'(입·목 국소)로 채워, 범위를 모르는
+                        # 반응에 '입·목 국소' 배지와 '익히면 괜찮다'는 문장이 붙었다(2026-12-12 검토).
+                        a.crossreact_severity = cr_sev if isinstance(cr_sev, str) and cr_sev in CROSSREACT_SEVERITIES \
+                            else None
 
     # ---- 중증도/증상 보조 ----
     _SEV_RANK = {"mild": 1, "moderate": 2, "severe": 3, "anaphylaxis": 4}
@@ -1514,6 +2030,15 @@ class QuestionnaireEngine:
         if severity:
             a.severity = severity
 
+    def _set_food_symptoms(self, a, manifestations, severity, risky):
+        """음식 판정의 증상·중증도 기록. 버린 답에 이 음식의 심한 반응이 있으면(risky) '경증'은 적지 않고 모름(None)으로
+        둔다 — 경증 배지·FHIR mild 가 그 아나필락시스 기록 옆에 서지 않게(5차 검토). 모름이면 앞선 판정 값도 지운다."""
+        if risky and severity == "mild":
+            severity = None
+        self._set_symptoms(a, manifestations, severity)
+        if severity is None:
+            a.severity = None
+
     _FOOD_SYMPTOM_TEXT = {
         "oral": "입·입술·목 가려움/부종",
         "skin": "두드러기·피부 발진",
@@ -1523,22 +2048,60 @@ class QuestionnaireEngine:
     }
 
     # ---- 카테고리별 판정 ----
-    def _classify_pollen(self, a, cat, answers, worse_months, oas, oas_foods=None, organs=None):
+    @staticmethod
+    def _abroad(screening) -> Optional[Tuple[str, Optional[str]]]:
+        """한국 밖 거주지 (국가, 지역) — 한국이거나 거주국을 모르면 None(예전처럼 한국 시기를 쓴다)."""
+        country = getattr(screening, "residence_country", None)
+        if not country or str(country).upper() == "KR":
+            return None
+        from services.pollen_forecast_service import get_pollen_forecast_service
+        return get_pollen_forecast_service().residence(screening)
+
+    @staticmethod
+    def _regional_pollen_season(cat, abroad) -> Optional[Dict[str, Any]]:
+        """한국 밖 거주자의 이 분류군(수목·잔디·잡초) 지역 시기 {months, label_ko, region_label_ko}. 없으면 None."""
+        from services.pollen_forecast_service import get_pollen_forecast_service
+        season = get_pollen_forecast_service().season_for(cat, *abroad)
+        return season if season and season.get("months") else None
+
+    def _classify_pollen(self, a, cat, answers, worse_months, oas, oas_foods=None, organs=None,
+                         food_reports=None, abroad=None):
         g = POLLEN_GROUPS[cat]
         season_ans = answers.get(QP_POLLEN + g["group"])
-        peak = set((a.kb or {}).get("peak_months_korea", []) or g["months"])
-        overlap = bool(peak & worse_months) if worse_months else None
-        if overlap is not None:
-            a.season_overlap = overlap    # 문진에서 답한 악화 계절 기준(리포트의 '시즌과 겹칩니다' 문장)
         name = _name(a)
         # 판정 근거에는 문항이 물은 '시기 묶음'을 달 없이 적는다. 달은 그 항원 자신의 시기 한 가지만
         # (pollen_forecast_service.allergen_season) 리포트·카드에 나가야 한다.
         when = f"{g['label']} 시기"
+        regional = None
+        if abroad is None:
+            peak = set((a.kb or {}).get("peak_months_korea", []) or g["months"])
+            overlap = bool(peak & worse_months) if worse_months else None
+            if overlap is not None:
+                a.season_overlap = overlap    # 문진에서 답한 악화 계절 기준(리포트의 '시즌과 겹칩니다' 문장)
+        else:
+            # 한국 밖 거주자는 한국 달력(peak_months_korea)으로 겹침을 보지 않는다 — 거주 지역 달력으로만 본다.
+            # 알래스카의 돼지풀은 7~8월인데, 한국 달(8~10월)로 '가을 악화 = 돼지풀'이라고 확정하던 자리다.
+            from services.pollen_forecast_service import TYPE_LABEL_KO, CATEGORY_TO_TYPE
+            regional = self._regional_pollen_season(cat, abroad)
+            overlap = bool(set(regional["months"]) & worse_months) if (regional and worse_months) else None
+            a.season_overlap = overlap
+            type_ko = TYPE_LABEL_KO[CATEGORY_TO_TYPE[cat]]
+            when = f"거주 지역의 {type_ko} 꽃가루 시기"
         oas_note = ""
         if oas_foods:
-            oas_note = (f" 또한 {name}{josa(name, '과와')} 교차반응으로 {', '.join(oas_foods)} 섭취 시 입·목 증상"
-                        f"(구강알레르기증후군)이 나타난다고 하셨습니다. 해당 음식은 생으로 먹을 때 특히 주의하고, "
-                        f"익히면 대개 증상이 줄어듭니다.")
+            # 입·목 증상만 보고된 음식에만 '익히면 줄어든다'를 쓴다. 전신·아나필락시스가 있었거나 범위를 모르는
+            # 음식(다른 꽃가루 문항에서 더 심하게 보고된 같은 음식 포함)에는 안심 문장 대신 진료 확인을 적는다.
+            reports = food_reports or {}
+            unsafe = [f for f in oas_foods if not oral_only(food_reports_lookup(reports, f))]
+            if not unsafe:
+                oas_note = (f" 또한 {name}{josa(name, '과와')} 교차반응으로 {', '.join(oas_foods)} 섭취 시 입·목 증상"
+                            f"(구강알레르기증후군)이 나타난다고 하셨습니다. 해당 음식은 생으로 먹을 때 특히 주의하고, "
+                            f"익히면 대개 증상이 줄어듭니다.")
+            else:
+                oas_note = (f" 또한 {name}{josa(name, '과와')} 교차반응으로 {', '.join(oas_foods)} 섭취 시 증상이 "
+                            f"있었다고 하셨습니다. {', '.join(unsafe)}{josa(unsafe[-1], '은는')} 전신 반응이나 심한 "
+                            f"증상이 있었거나 증상 범위를 알 수 없어, 익혀도 안전하다고 보지 않습니다. 진료에서 확인하기 "
+                            f"전에는 다시 먹지 마세요.")
         elif oas == YES and (a.kb or {}).get("oral_allergy_syndrome_ko"):
             oas_note = (f" 또한 {name} 감작은 일부 생과일·채소와 교차반응(구강알레르기증후군)을 "
                         f"일으킬 수 있어, 해당 음식 섭취 시 입·목 증상에 유의하세요.")
@@ -1550,10 +2113,26 @@ class QuestionnaireEngine:
             verdict = "sensitized"
         elif overlap is True:
             verdict = "relevant"
-        elif overlap is False:
+        elif overlap is False and abroad is None:
             verdict = "sensitized"
         else:
+            # 한국 밖: 지역 시기와 답한 악화 시기가 어긋나거나(overlap False) 지역 시기를 모르면 판정을 미룬다
             verdict = "indeterminate"
+
+        if verdict == "indeterminate" and abroad is not None and worse_months:
+            a.relevance = ClinicalRelevance.INDETERMINATE
+            if regional:
+                where = regional.get("region_label_ko") or "사시는 지역"
+                months = regional.get("label_ko") or "·".join(f"{m}월" for m in regional["months"])
+                a.rationale_ko = (
+                    f"답해주신 악화 시기가 {when}와 겹치지 않습니다. {where}에서 {type_ko} 꽃가루는 "
+                    f"{months}에 날립니다. 이 꽃가루 때문인지 단정하지 않고 판정을 보류합니다. "
+                    f"그 시기에 코·눈 증상이 심해지는지 지켜봐 주세요.{oas_note}")
+            else:
+                a.rationale_ko = (
+                    f"거주 지역의 꽃가루 시기 자료가 없어, 답해주신 악화 시기만으로는 판정하지 않고 보류합니다. "
+                    f"그 지역에서 이 꽃가루가 날리는 때에 코·눈 증상이 심해지는지 지켜봐 주세요.{oas_note}")
+            return
 
         if verdict == "relevant":
             a.relevance = ClinicalRelevance.CLINICALLY_RELEVANT
@@ -1821,12 +2400,14 @@ class QuestionnaireEngine:
                 "벌에 쏘였을 때의 반응 정보가 부족해 판정을 보류합니다. 쏘인 적이 있다면 그때 쏘인 자리만 "
                 "부었는지, 온몸에 반응이 있었는지를 진료에서 알려 주세요.")
 
-    def _classify_shellfish(self, a, key, answers, has_mite=False):
-        """갑각류(새우·게) — 양방향 감별: 강양성이어도 무증상이면 감작만."""
+    def _classify_shellfish(self, a, key, answers, has_mite=False, unresolved=None):
+        """갑각류(새우·게) — 양방향 감별: 강양성이어도 무증상이면 감작만.
+        unresolved: 버린 답의 심한 반응 기록 — 이 음식에 있으면 중증도를 '경증'으로 적지 않는다(모름)."""
         name = _name(a)
+        risky = any(u.get("key") == key or _same_food(u, a) for u in (unresolved or []))
         react = answers.get(QP_SHELLFISH + key)
-        # 전신반응 게이트에서 이 음식을 지목했으면 전신으로 승격
-        if key in _multi(answers.get(Q_FOOD_SYSTEMIC_FOODS)):
+        # 전신반응 게이트에서 이 음식을 지목했으면 전신으로 승격(게이트 답이 '아니오'면 남은 선택은 읽지 않는다)
+        if key in _systemic_picks(answers):
             react = "systemic"
         trop = " (집먼지진드기와의 트로포마이오신 교차반응 가능성도 함께 고려됩니다.)" if has_mite else ""
         if react == "systemic":
@@ -1835,14 +2416,15 @@ class QuestionnaireEngine:
                 f"{name} 섭취 시 두드러기·호흡곤란 등 전신 증상이 있어, 임상적으로 의미 있는 갑각류 "
                 f"알레르기로 판단됩니다. 섭취를 피하고 전문의 평가·응급계획이 필요합니다.{trop}")
             sev = self._pick_severity(answers, QP_SEVERITY + key, QP_FOOD_SYSTEMIC_SEV + key, default="severe")
-            self._set_symptoms(a, [f"{name} 섭취 시 전신 증상(두드러기·호흡곤란 등)"], sev)
+            self._set_food_symptoms(a, [f"{name} 섭취 시 전신 증상(두드러기·호흡곤란 등)"], sev, risky)
         elif react == "oral":
             a.relevance = ClinicalRelevance.CLINICALLY_RELEVANT
             a.rationale_ko = (
                 f"{name} 섭취 시 입·목에 국소 증상이 있습니다(구강알레르기증후군형). 생물·많은 양에서 특히 "
                 f"주의하고, 증상이 심해지면 전문의와 상의하세요.{trop}")
-            sev = self._pick_severity(answers, QP_SEVERITY + key, default="mild")
-            self._set_symptoms(a, [f"{name} 섭취 시 입·목 국소 증상"], sev)
+            # 예전에는 답하지 않은 중증도를 늘 '경증'으로 채워, 버린 답에 아나필락시스가 있던 새우도 경증이었다(5차 검토)
+            sev = self._pick_severity(answers, QP_SEVERITY + key, default=None if risky else "mild")
+            self._set_food_symptoms(a, [f"{name} 섭취 시 입·목 국소 증상"], sev, risky)
             a.symptom_sites = []          # 입·목 증상만 — 주증상 부위(피부·소화기·호흡기)에 잇지 않는다
         elif react == "none":
             a.relevance = ClinicalRelevance.SENSITIZED_ONLY
@@ -1850,18 +2432,36 @@ class QuestionnaireEngine:
                 f"검사는 양성(때로 강양성)이지만 {name}{josa(name, '을를')} 실제로 문제없이 드시고 있습니다. → 감작만 된 "
                 f"상태로, 불필요하게 갑각류를 끊을 필요가 없습니다. 새 증상이 생기면 재평가하세요.{trop}")
         else:  # never / 정보부족
+            # 검사 양성인데 먹어 본 적이 없거나 모르는 음식을 집에서 먹어 보게 하지 않는다(집에서 하는 유발시험).
+            # 먹어도 되는지는 진료에서 확인한다 — 예전 문장은 '소량부터 섭취해 반응을 관찰'하라고 했다(2026-12-12 검토).
             a.relevance = ClinicalRelevance.INDETERMINATE
             a.rationale_ko = (
-                f"{name}{josa(name, '을를')} 먹어본 경험·증상 정보가 부족해 판정을 보류합니다. 소량부터 섭취해 반응을 "
-                f"관찰하되, 과거 전신 반응이 있었다면 전문의와 먼저 상의하세요.{trop}")
+                f"{name}{josa(name, '을를')} 먹어본 경험·증상 정보가 부족해 판정을 보류합니다. 반응을 보려고 스스로 "
+                f"먹지 마세요. 일부러 먹기 전에 먹어도 되는지 진료에서 먼저 확인하세요.{trop}")
 
-    def _classify_food_symptoms(self, a, key, answers, food_systemic):
-        """일반 음식 — 증상 유형(다중)으로 판정·중증도 구분."""
+    # 음식별 반응 보고 값 → 중증도의 하한(같은 음식의 다른 문항에서 더 심한 반응이 보고됐으면 그만큼 올린다)
+    _REPORT_SEVERITY = {"oral": "mild", "systemic": "moderate", "severe": "severe", "anaphylaxis": "anaphylaxis"}
+
+    def _worst_severity(self, sev, reports):
+        best = sev
+        for r in reports or []:
+            cand = self._REPORT_SEVERITY.get(r)
+            if cand and self._SEV_RANK.get(cand, 0) > self._SEV_RANK.get(best, 0):
+                best = cand
+        return best
+
+    def _classify_food_symptoms(self, a, key, answers, food_systemic, food_reports=None, unresolved=None):
+        """일반 음식 — 증상 유형(다중)으로 판정·중증도 구분.
+        food_reports: 음식별 반응 보고(food_severity_reports) — 같은 음식이 교차반응 문항에서 더 심하게 보고됐으면
+        중증도와 '익히면 줄어든다' 문장이 그 보고를 따른다.
+        unresolved: 버린 답의 심한 반응 기록 — 이 음식에 있으면 중증도를 '경증'으로 짐작하지 않는다."""
         name = _name(a)
+        risky = any(u.get("key") == key or _same_food(u, a) for u in (unresolved or []))
+        here = food_reports_lookup(food_reports or {}, a.allergen_name, a.korean_name)
         syms = set(_multi(answers.get(QP_FOOD_SYMPTOMS + key)))
         systemic_syms = syms & {"skin", "gi", "breathing", "anaphylaxis"}
-        # 전신반응 게이트에서 이 음식을 지목했는지
-        picked_systemic = key in _multi(answers.get(Q_FOOD_SYSTEMIC_FOODS))
+        # 전신반응 게이트에서 이 음식을 지목했는지(게이트 답이 '아니오'면 남은 선택은 숨겨진 답 — 읽지 않는다)
+        picked_systemic = key in _systemic_picks(answers)
         manifest = [self._FOOD_SYMPTOM_TEXT[s] for s in
                     ("oral", "skin", "gi", "breathing", "anaphylaxis") if s in syms]
         if "none" in syms and not (syms - {"none"}) and not picked_systemic:
@@ -1869,30 +2469,53 @@ class QuestionnaireEngine:
             a.rationale_ko = (
                 f"검사는 양성이지만 {name}{josa(name, '을를')} 현재 문제없이 섭취하고 있습니다. → 감작만 된 상태로 보이며, "
                 f"불필요한 식이 제한은 오히려 해로울 수 있습니다.")
-        elif systemic_syms or food_systemic == YES or picked_systemic:
+        elif systemic_syms or picked_systemic:
+            # 이 음식에 대해 고른 증상이 있거나, 전신 반응 음식으로 이 음식을 직접 골랐을 때만 확정한다.
+            # '음식 전신 반응 있음'(food_systemic) 한 가지 답은 어느 음식인지 묻는 문항을 여는 데만 쓴다 — 예전에는
+            # 그 답 하나로 고르지 않은 양성 음식까지 모두 '전신 반응 확정'이 되었다(2026-12-12 검토).
             a.relevance = ClinicalRelevance.CLINICALLY_RELEVANT
             severe = ("anaphylaxis" in syms) or ("breathing" in syms) or picked_systemic
-            systemic_wording = severe or (food_systemic == YES)
             note = " 전신 반응(호흡곤란·아나필락시스) 병력은 응급 위험이 있어 반드시 전문의 평가와 응급계획이 필요합니다." if severe else ""
             a.rationale_ko = (
-                f"{name} 섭취 시 {'전신 ' if systemic_wording else ''}알레르기 증상이 재현되어 임상적으로 의미 있는 "
+                f"{name} 섭취 시 {'전신 ' if severe else ''}알레르기 증상이 재현되어 임상적으로 의미 있는 "
                 f"음식 알레르기로 판단됩니다.{note}")
             default_sev = "severe" if severe else "moderate"
             sev = self._pick_severity(answers, QP_SEVERITY + key, QP_FOOD_SYSTEMIC_SEV + key, default=default_sev)
-            self._set_symptoms(a, manifest or [f"{name} 섭취 시 전신 알레르기 증상"], sev)
+            sev = self._worst_severity(sev, here)
+            self._set_food_symptoms(a, manifest or [f"{name} 섭취 시 전신 알레르기 증상"], sev, risky)
             # 어떤 증상이었는지 고른 경우에만 부위를 정한다. '전신 반응이 있었다'만 답했으면 부위를 알 수 없다(None).
             a.symptom_sites = _sites_of(syms) if manifest else None
         elif "oral" in syms:
             a.relevance = ClinicalRelevance.CLINICALLY_RELEVANT
+            # 같은 음식의 모든 보고(직접 + 교차반응)를 먼저 모으고 중증도와 '익히면' 문장을 정한다.
+            # 예) 자작나무 문항에서 사과 아나필락시스 + 사과 직접 문항은 입·목 증상(중증도 무응답) → 예전에는 경증·
+            # '가열 시 줄어듭니다'였다(2026-12-12 검토). 이제 아나필락시스로 올리고 안심 문장을 쓰지 않는다.
+            # 버린 답에 이 음식의 심한 반응이 있었으면(risky) 답하지 않은 중증도를 '경증'으로 채우지 않는다(모름)
+            base = self._pick_severity(answers, QP_SEVERITY + key, default=None if risky else "mild")
+            # 이때는 '입·목 증상'(oral) 보고로 경증을 채우지도 않는다 — 더 심한 보고만 중증도를 올린다
+            sev = self._worst_severity(base, here if (base or not risky) else [t for t in here if t != "oral"])
+            cooked = (" 대개 가열 시 증상이 줄어듭니다." if sev in ("mild", "moderate") and oral_only(here or ["oral"])
+                      else " 같은 음식에 전신 반응이나 심한 증상이 있었거나 범위를 알 수 없어 익혀도 안전하다고 보지 "
+                           "않습니다. 진료에서 확인하기 전에는 다시 먹지 마세요.")
             a.rationale_ko = (
-                f"{name} 섭취 시 입·목에 국소 증상이 있습니다(구강알레르기증후군형). 생물에서 특히 주의하고, "
-                f"대개 가열 시 증상이 줄어듭니다.")
-            sev = self._pick_severity(answers, QP_SEVERITY + key, default="mild")
-            self._set_symptoms(a, manifest or [f"{name} 섭취 시 입·목 국소 증상"], sev)
+                f"{name} 섭취 시 입·목에 국소 증상이 있습니다(구강알레르기증후군형). 생물에서 특히 주의하세요.{cooked}")
+            self._set_food_symptoms(a, manifest or [f"{name} 섭취 시 입·목 국소 증상"], sev, risky)
             a.symptom_sites = []
         else:
             a.relevance = ClinicalRelevance.INDETERMINATE
             a.rationale_ko = f"{name} 섭취 경험·증상 정보가 부족해 판정을 보류합니다."
+            if food_systemic == YES:
+                # 전신 반응 병력은 지우지 않는다 — 이 음식에 잇지 않고 따로 적는다(어느 음식인지는 진료에서 확인)
+                picked = _multi(answers.get(Q_FOOD_SYSTEMIC_FOODS))
+                if not picked:
+                    a.rationale_ko += (
+                        " 음식을 먹은 뒤 전신 증상이 있었다고 하셨지만 어느 음식이었는지는 고르지 않으셨습니다. "
+                        "그 반응은 어느 항원에도 잇지 않고 따로 두었으니, 어떤 음식이었는지 진료에서 꼭 알려 주세요.")
+                else:
+                    which = "그 밖의 음식(검사에 없던 음식)을 고르셨고" if "other" in picked else "다른 음식을 고르셨고"
+                    a.rationale_ko += (
+                        f" 전신 증상을 일으킨 음식으로 {which} {name}{josa(name, '은는')} 고르지 않으셨습니다. "
+                        f"그 반응은 {name}에 잇지 않았습니다.")
 
     def _classify_other(self, a, key, answers, pattern):
         """미분류(other) 양성 항원 — 범용 노출·섭취 증상으로 판정(Q-1: 질문 누락 차단)."""

@@ -76,8 +76,10 @@
 |---|---|---|---|---|---|
 | OpenAI gpt-5.4 | 99.9% | 91.5% | 99.2% | 1/98 | 74초 |
 | 연구실 Ollama qwen3.8:27b | 98.9% | 95.0% | 99.3% | 26/98 | 363초 |
+| 연구실 Ollama qwen4:35b-a3b (2026-12-12, 현재 기본값) | 99.9% | 97.0% | 99.7% | 1/98 | 115초 |
 
 - gpt-5.4 정밀도를 낮춘 주원인은 두 번 읽기 병합에서 생긴 중복행(128행)이다.
+- **2026-12-12 모델 갱신**: 연구실 서버의 OCR 기본 모델을 qwen4:35b-a3b로 바꿨다. medgemma:27b는 행을 지어내 쓰지 않는다. 연구실 서버의 상담은 gpt-oss:120b를 유지한다. 기본 엔진(OpenAI)의 OCR·상담 모델은 gpt-6-luna다(2026-12-14 확인, 모델 ID `gpt-6-luna`). 상세: [`docs/llm_backend_2026-09-24.md`](docs/llm_backend_2026-09-24.md)
 - **결함 수정**: 병합 키 정규화로 중복행 제거, 성분 항원의 매퍼 우회, 가로 사진 자동 회전(Tesseract OSD). 회귀 테스트 `test_ocr_real_sheet_fixes.py`.
 - **평가 스크립트**: `scripts/eval_real_ocr.py`(실행) · `scripts/eval_real_ocr_report.py`(채점·리포트).
 - **모델·예산**: OpenAI 기본 모델은 gpt-6-luna다. 누적 1,000만 토큰까지는 gpt-5.6-luna를 먼저 쓴다(`services/llm_usage.py`). 키 여러 개를 호출마다 번갈아 쓴다. 예산을 넘으면 알림 메일을 1회 보낸다. 상세: [`docs/llm_token_budget_2026-10-09.md`](docs/llm_token_budget_2026-10-09.md)
