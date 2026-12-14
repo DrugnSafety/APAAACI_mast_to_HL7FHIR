@@ -139,6 +139,24 @@ tabs = st.tabs(tab_titles)
 # =====================================================================
 # Step 1: 업로드 & OCR + 점검
 # =====================================================================
+def _reset_after_ocr():
+    """새 판독·수정 취소 뒤에는 확정 전 상태로 돌아간다.
+
+    예전에는 판독이 끝나면 바로 2단계가 열려서, 확인 표시('판독이 중간에 끊김')를 받지 않은 행 목록이나
+    확정하지 않은 판독으로 3·5단계까지 갈 수 있었다(2026-12-12 4차 검토). 2단계는 '확정' 뒤에만 열린다.
+    """
+    st.session_state.edited_ocr_result = None
+    st.session_state.current_step = 0
+    for _k in ("relevance_result", "patient_report", "cardnews_html", "fhir_observation", "fhir_allergy",
+               "fhir_patient_id"):
+        st.session_state[_k] = None
+    # 앞 결과지에서 받은 '원본과 대조했습니다' 확인은 새 결과지에 쓰지 않는다 — 확인 칸의 key 에 판독 번호를 넣는다
+    st.session_state["ocr_run"] = st.session_state.get("ocr_run", 0) + 1
+
+
+_VERDICT_KO = {"positive": "양성", "negative": "음성", "equivocal": "확인 필요", "unknown": "확인 필요"}
+
+
 with tabs[0]:
     st.header("📷 1단계. 검사지 업로드 및 OCR")
     col1, col2 = st.columns([2, 1])
@@ -158,10 +176,8 @@ with tabs[0]:
                     try:
                         ocr = get_ocr_service(api_key=st.session_state.api_key)
                         st.session_state.ocr_result = ocr.extract_from_image(image)
-                        st.session_state.edited_ocr_result = None
+                        _reset_after_ocr()
                         st.success("OCR 분석 완료! 아래에서 결과를 점검해주세요.")
-                        if st.session_state.current_step < 1:
-                            st.session_state.current_step = 1
                         st.rerun()
                     except Exception as e:
                         st.error(f"OCR 분석 오류: {e}")
@@ -185,18 +201,24 @@ with tabs[0]:
             help="OCR이 검사 종류를 잘못 인식했다면 여기서 바로잡으세요. (SPT=팽진 mm, MAST/UniCAP=특이 IgE kU/L)")
         c2.metric("추출 항목", len(ocr_result.results))
         rs = get_relevance_service()
-        pos0 = sum(1 for r in ocr_result.results if rs._is_positive(r, ocr_result.test_type))
-        c3.metric("양성(자동판정)", pos0)
+        from services.ocr_validation import FLAG_TEXT_KO
+        _saline = rs.negative_control_mm(ocr_result)
+        # 판정은 웹 화면·리포트·FHIR 과 같은 함수로 낸다. 예전에는 양성이 아니면 모두 '음성'으로 보여서
+        # class 3 + '<0.35' 처럼 판정하지 않는 행이 음성으로 확정됐다(2026-12-12 4차 검토).
+        _status0 = [rs.result_status(r, ocr_result.test_type, _saline) for r in ocr_result.results]
+        c3.metric("양성(자동판정)", sum(1 for x in _status0 if x == "positive"))
 
-        _table_columns = ["No.", "알러젠", "한글명", "수치", "단위", "Class", "판정"]
+        _table_columns = ["No.", "알러젠", "한글명", "수치", "원문 표기", "단위", "Class", "판정", "검토"]
         rows = []
-        for r in ocr_result.results:
+        for r, _st0 in zip(ocr_result.results, _status0):
             value = r.value if r.value is not None else r.mean_mm
             rows.append({
                 "No.": r.index, "알러젠": r.allergen_name, "한글명": r.korean_name or "",
-                "수치": value if value is not None else 0.0, "단위": r.unit or "",
+                # 읽은 숫자가 없으면 빈칸으로 둔다 — 0.00 을 채우면 '<0.35' 가 확정 때 0 으로 바뀐다
+                "수치": value, "원문 표기": r.value_text or r.size_text or "", "단위": r.unit or "",
                 "Class": str(r.class_value) if r.class_value is not None else "",
-                "판정": "양성" if rs._is_positive(r, ocr_result.test_type) else "음성",
+                "판정": _VERDICT_KO[_st0],
+                "검토": " / ".join(FLAG_TEXT_KO.get(f, f) for f in (r.review_flags or [])),
             })
 
         if not rows:
@@ -210,7 +232,10 @@ with tabs[0]:
                 column_config={
                     "No.": st.column_config.NumberColumn("No.", disabled=True),
                     "수치": st.column_config.NumberColumn("수치", format="%.2f"),
-                    "판정": st.column_config.SelectboxColumn("판정", options=["양성", "음성"], required=True),
+                    "원문 표기": st.column_config.TextColumn("원문 표기", disabled=True,
+                                                        help="결과지에 찍힌 '<0.35'·'5×5' 같은 표기. 수치를 고치면 이 표기는 지워집니다."),
+                    "판정": st.column_config.SelectboxColumn("판정", options=["양성", "음성", "확인 필요"], required=True),
+                    "검토": st.column_config.TextColumn("검토", disabled=True),
                 },
             )
             pos_rows = edited_df[edited_df["판정"] == "양성"]
@@ -218,36 +243,97 @@ with tabs[0]:
                 st.warning(f"🔴 양성 알러젠 {len(pos_rows)}개: " +
                            ", ".join(f"{row['알러젠']}" for _, row in pos_rows.iterrows()))
 
+        # 행 목록 자체를 믿기 어려운 판독(되풀이·중간에 끊김)은 따로 확인을 받는다 — 웹 화면과 같은 규칙.
+        from services.ocr_validation import DOC_FLAG_TEXT_KO
+        _review = (getattr(ocr_result, "metadata", None) or {}).get("review") or {}
+        _acked = True
+        for _flag in [f for f in (_review.get("doc_flags") or []) if f in ("repeated_rows", "output_truncated")]:
+            st.error("⚠️ " + DOC_FLAG_TEXT_KO[_flag])
+            _acked = st.checkbox("원본 결과지와 행 수를 대조했습니다", key=f"ack_{_flag}_{st.session_state.get('ocr_run', 0)}") and _acked
+
         cc1, cc2 = st.columns(2)
         with cc1:
             if st.button("↩️ 수정 취소", use_container_width=True):
-                st.session_state.edited_ocr_result = None
+                _reset_after_ocr()
                 st.rerun()
         with cc2:
             if st.button("✅ 확정하고 다음 단계로", type="primary", use_container_width=True,
-                         disabled=not rows):
+                         disabled=not rows or not _acked):
                 from copy import deepcopy
+                from models.schemas import determine_interpretation
+                from services.category_resolver import control_kind
                 edited = deepcopy(ocr_result)
                 edited.test_type = TestType(selected_test_type)
+                _spt = edited.test_type == TestType.SPT
+                _pick = {"양성": InterpretationType.POSITIVE, "음성": InterpretationType.NEGATIVE}
+                _undecided = []      # 사용자가 판정을 '확인 필요'로 바꾼 행 — 양성/음성을 정해야 확정한다
                 for idx, row in edited_df.iterrows():
-                    if idx < len(edited.results):
-                        edited.results[idx].allergen_name = row["알러젠"]
-                        edited.results[idx].korean_name = row["한글명"] or None
-                        edited.results[idx].value = row["수치"]
-                        edited.results[idx].unit = row["단위"] or None
-                        edited.results[idx].interpretation = (
-                            InterpretationType.POSITIVE if row["판정"] == "양성"
-                            else InterpretationType.NEGATIVE)
-                st.session_state.edited_ocr_result = edited
-                # 이후 단계 결과 초기화(재평가)
-                st.session_state.relevance_result = None
-                st.session_state.patient_report = None
-                st.session_state.cardnews_html = None
-                st.session_state.fhir_observation = None
-                st.session_state.fhir_allergy = None
-                st.session_state.current_step = max(st.session_state.current_step, 1)
-                st.success("OCR 결과가 확정되었습니다. '2단계' 탭으로 이동하세요.")
-                st.rerun()
+                    if idx >= len(edited.results):
+                        continue
+                    _r = edited.results[idx]
+                    _r.allergen_name = row["알러젠"]
+                    _r.korean_name = row["한글명"] or None
+                    _r.unit = row["단위"] or None
+                    # Class 칸을 고치면 그 값을 쓴다 — 예전에는 고친 Class 를 버려서 class 3 + '<0.35' 를 바로잡을 수 없었다
+                    _cls_old = str(_r.class_value) if _r.class_value is not None else ""
+                    _cls_new = str(row["Class"] or "").strip()
+                    _cls_changed = _cls_new != _cls_old
+                    if _cls_changed:
+                        _r.class_value = _cls_new or None
+                    _shown = _r.value if _r.value is not None else _r.mean_mm
+                    _new = row["수치"]
+                    _new = None if _new is None or pd.isna(_new) else float(_new)
+                    _val_changed = _new != _shown if (_new is None or _shown is None) \
+                        else abs(_new - float(_shown)) > 1e-9
+                    if _val_changed:
+                        # 숫자를 적었으면 그 숫자가 이 행의 값이다 — 옛 구간 표기·크기 표기를 남기면 판정·FHIR 이
+                        # 옛 표기를 먼저 읽는다. SPT 는 mean_mm → size_text → value 순으로 읽으므로 함께 맞춘다.
+                        _r.value = _new
+                        _r.value_text = None
+                        if _spt:
+                            _r.mean_mm = _new
+                            _r.size_text = None
+                    _verdict_changed = row["판정"] != _VERDICT_KO[_status0[idx]] or \
+                        edited.test_type != ocr_result.test_type
+                    if row["판정"] == "확인 필요" and _VERDICT_KO[_status0[idx]] != "확인 필요":
+                        _undecided.append(_r)
+                    if _verdict_changed and row["판정"] in _pick:
+                        _r.interpretation = _pick[row["판정"]]
+                    elif _val_changed or _cls_changed:
+                        # 값만 고치고 판정을 그대로 두면 고친 값에서 판정을 다시 낸다 — 6mm 양성 행을 0mm 로
+                        # 고쳤는데 옛 '양성'이 남으면 0mm 양성이 내보내진다(2026-12-12 4차 검토).
+                        _r.interpretation = determine_interpretation(
+                            test_type=edited.test_type, mean_mm=_r.mean_mm, class_value=_r.class_value,
+                            value=_r.value, histamine_control=edited.patient.histamine_mean_mm,
+                            value_text=_r.value_text)
+                # 판정이 나지 않는 행이 남으면 확정하지 않는다 — class 와 구간 표기가 반대인 행은 판정 칸으로는
+                # 풀리지 않는다(서버가 그 행을 판정하지 않는다). Class 나 수치를 원본대로 고쳐야 한다.
+                _saline_new = rs.negative_control_mm(edited)
+                # 다른 척도 단위(IU/L 등)에 class 가 없는 행은 서버가 판정하지 않는 행이다(리포트에 '확인 필요'로
+                # 나간다). 판정 칸으로 풀 수 없으므로 확정을 막지 않는다 — 웹 화면과 같은 규칙.
+                _open = [r for r in edited.results
+                         if not control_kind(r.allergen_name, r.korean_name or "", r.category)
+                         and not (not _spt and rs.off_scale_unit(r.unit))
+                         and rs.result_status(r, edited.test_type, _saline_new) == "unknown"]
+                _open += [r for r in _undecided if r not in _open]
+                if _open:
+                    st.error("⚠️ 판정하지 못한 행이 있습니다: "
+                             + ", ".join(str(r.allergen_name or r.korean_name or r.index) for r in _open[:10])
+                             + ("…" if len(_open) > 10 else "")
+                             + " — 원본 결과지를 보고 수치나 Class 를 고치거나, 판정 칸에서 양성/음성을 골라 주세요. "
+                               "Class 와 '<'·'>' 표기가 서로 반대인 행은 수치나 Class 를 고쳐야 합니다.")
+                else:
+                    st.session_state.edited_ocr_result = edited
+                    # 이후 단계 결과 초기화(재평가)
+                    st.session_state.relevance_result = None
+                    st.session_state.patient_report = None
+                    st.session_state.cardnews_html = None
+                    st.session_state.fhir_observation = None
+                    st.session_state.fhir_allergy = None
+                    st.session_state.fhir_patient_id = None      # 번들을 새로 만들 때 id 도 새로 만든다
+                    st.session_state.current_step = max(st.session_state.current_step, 1)
+                    st.success("OCR 결과가 확정되었습니다. '2단계' 탭으로 이동하세요.")
+                    st.rerun()
 
 
 # =====================================================================
@@ -560,11 +646,15 @@ with tabs[4]:
         fhir = get_fhir_service()
         feedback = _relevance_to_symptom_feedback(result, st.session_state.patient_info)
 
+        # 한 번의 내보내기는 한 환자 id 를 쓴다 — 두 번들이 서로 다른 Patient 를 가리키면 받는 쪽에서 두 사람이 된다.
+        # 이름은 id 로 넘기지 않는다(영문 이름 'Alex.Kim' 은 id 문법에 맞아 동명이인이 한 사람으로 묶인다).
+        if not st.session_state.get("fhir_patient_id"):
+            st.session_state.fhir_patient_id = fhir._patient_id()
+        pid = st.session_state.fhir_patient_id
         if st.session_state.fhir_observation is None:
-            st.session_state.fhir_observation = fhir.create_observation_bundle(
-                ocr_result, patient_id=st.session_state.patient_info.get("name"))
+            st.session_state.fhir_observation = fhir.create_observation_bundle(ocr_result, patient_id=pid)
         if st.session_state.fhir_allergy is None:
-            st.session_state.fhir_allergy = fhir.create_allergy_intolerance_bundle(feedback, ocr_result)
+            st.session_state.fhir_allergy = fhir.create_allergy_intolerance_bundle(feedback, ocr_result, patient_id=pid)
 
         st.caption("AllergyIntolerance는 '실제 주의(임상적으로 의미 있는)'로 판정된 알러젠만 confirmed로 생성됩니다.")
         col1, col2 = st.columns(2)

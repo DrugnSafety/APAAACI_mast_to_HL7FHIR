@@ -26,6 +26,10 @@ GENERIC_NAME_TOKENS = frozenset({
 })
 
 
+# SCTID·CDM 조회에서 지우고 다시 보는 수식어('Birch pollen' → 'Birch', 'D. farinae protein' → 'D. farinae')
+_QUALIFIER_RE = re.compile(r"\b(pollen|dander|epithelium|protein|mix|mixture|allergen|hair|fur|feathers)\b", re.I)
+
+
 def _name_tokens(text: str) -> List[str]:
     return [t for t in re.split(r"[\s,;/()·\-]+", (text or "").lower()) if t]
 
@@ -148,6 +152,7 @@ class AllergenMapper:
         self.cdm_lookup: Dict[str, int] = {}
         self.cdm_qualifiers: Dict[str, Any] = {}
         self.cdm_spt_method: Dict[str, Any] = {}
+        self._cdm_stripped: Dict[str, Optional[int]] = {}
         try:
             path = Path(__file__).resolve().parent.parent / "data" / "cdm_snomed_mapping.json"
             if not path.exists():
@@ -159,6 +164,15 @@ class AllergenMapper:
             self.cdm_spt_method = data.get("spt_method", {})
             # 저장된 lookup(정규화 키 → 인덱스) 재사용
             self.cdm_lookup = {k: v for k, v in (data.get("lookup") or {}).items()}
+            # 수식어를 지운 이름 → 인덱스. 서로 다른 concept 가 같은 키가 되면 모호하므로 None 으로 막는다.
+            for idx, e in enumerate(self.cdm_entries):
+                for label in (e.get("source_value"), e.get("concept_name")):
+                    k = self._cdm_norm(_QUALIFIER_RE.sub("", label or ""))
+                    if not k or (k in self._cdm_stripped and self._cdm_stripped[k] is None):
+                        continue
+                    prev = self._cdm_stripped.get(k, idx)
+                    same = str(self.cdm_entries[prev].get("concept_id")) == str(e.get("concept_id"))
+                    self._cdm_stripped[k] = prev if same else None
             logger.info(f"CDM SNOMED 기매핑 로드: {len(self.cdm_entries)}개 항원, {len(self.cdm_lookup)} 키")
         except Exception as e:  # 데이터 파일 문제로 전체 매핑이 죽지 않도록 방어
             logger.warning(f"CDM SNOMED 기매핑 로드 실패(무시): {e}")
@@ -183,33 +197,61 @@ class AllergenMapper:
         return {"system": "https://athena.ohdsi.org/search-terms/terms",
                 "code": str(m["concept_id"]), "display": m.get("display") or "Skin prick test method"}
 
+    # CDM lookup 에는 병원 SPT 패널 표기('Rye (호밀풀)', 'Meadow (넓은김의털)')에서 괄호를 떼어 만든 키가 있다.
+    # 괄호 속 한글이 종을 정해 주던 표기라, 영문 낱말만 남은 키는 다른 결과지에서 다른 항원이다:
+    # 'Rye' = 호밀풀(g5)·재배 호밀 꽃가루(g12)·호밀 음식(f5), 'Meadow' = 넓은김의털(g4)·왕포아풀(g8, Meadow grass).
+    _AMBIGUOUS_CDM_KEYS = frozenset({"rye", "meadow"})
+
     def cdm_find(self, name: str, korean: str = "") -> Optional[Dict[str, Any]]:
-        """CDM 기매핑에서 항원 concept 를 조회. 실패 시 접미사 제거·부분일치로 재시도."""
+        """CDM 기매핑에서 항원 concept 를 조회. 정확 일치 → 레지스트리 정규명 → 접미사 제거 후 정확 일치.
+
+        부분 문자열 일치는 쓰지 않는다. 예전에는 정규화 키가 서로 포함되기만 하면 붙여, 'Pea' 가 Peanut,
+        'Goat milk' 가 Oat, 'Catfish' 가 Cat dander, 'Pineapp1e' 가 Pine 꽃가루 코드를 받았다(2026-12-12 검토).
+        풀리지 않는 이름은 코드 없이 텍스트로만 내보낸다."""
         if not self.cdm_entries:
             return None
-        for cand in (name, korean):
-            k = self._cdm_norm(cand)
-            if k and k in self.cdm_lookup:
+
+        def hit(text):
+            k = self._cdm_norm(text)
+            if k and k in self.cdm_lookup and k not in self._AMBIGUOUS_CDM_KEYS:
                 return self.cdm_entries[self.cdm_lookup[k]]
-        # 'pollen/dander/protein …' 접미사 제거 후 재시도
-        stripped = re.sub(r"\b(pollen|dander|epithelium|protein|mix|mixture|allergen|hair|fur|feathers)\b",
-                          "", name or "", flags=re.I).strip()
-        k = self._cdm_norm(stripped)
-        if k and k in self.cdm_lookup:
-            return self.cdm_entries[self.cdm_lookup[k]]
-        # 부분 일치(정규화 키가 서로 포함) — 짧은 오타/약어 흡수
-        if k and len(k) >= 3:
-            for key, idx in self.cdm_lookup.items():
-                if len(key) >= 3 and (k in key or key in k):
-                    return self.cdm_entries[idx]
+            return None
+
+        entry = self._registry_entry(name, korean)
+        for cand in (name, korean, *((entry.canonical_name, entry.korean_name) if entry else ())):
+            found = hit(cand)
+            if found:
+                return found
+        # 'pollen/dander/protein …' 수식어를 양쪽에서 지우고 정확 일치('Dermatophagoides farinae' ↔
+        # 'Dermatophagoides farinae protein'). 서로 다른 concept 가 같은 키가 되면 쓰지 않는다(_cdm_stripped).
+        for cand in (name, entry.canonical_name if entry else None):
+            stripped = _QUALIFIER_RE.sub("", cand or "").strip()
+            found = hit(stripped)
+            if found:
+                return found
+            idx = self._cdm_stripped.get(self._cdm_norm(stripped))
+            if idx is not None and self._cdm_norm(stripped) not in self._AMBIGUOUS_CDM_KEYS:
+                return self.cdm_entries[idx]
+        return None
+
+    def _registry_entry(self, name: str, korean: str = "") -> Optional[AllergenMapping]:
+        """레지스트리에서 같은 항원으로 풀리는 항목(find_allergen — 닮은 이름을 가르는 규칙을 거친다)."""
+        for cand in (name, korean):
+            if cand and cand.strip():
+                entry = self.find_allergen(cand)
+                if entry is not None:
+                    return entry
         return None
 
     # OMOP(CDM) concept_id 폴백용 system URI — SCTID 와 혼동하지 않기 위해 분리
     OMOP_SYSTEM = "https://athena.ohdsi.org/search-terms/terms"
 
     def sctid_find(self, name: str, korean: str = "") -> Optional[Dict[str, str]]:
-        """실제 SNOMED CT SCTID 매핑 조회. 정확 일치 → 수식어 제거 후 재시도.
-        (예: OCR 의 'Birch pollen' → 레지스트리 canonical 'Birch')"""
+        """실제 SNOMED CT SCTID 매핑 조회. 정확 일치 → 레지스트리 정규명 → 수식어 제거 후 재시도.
+        (예: OCR 의 'Birch pollen' → 레지스트리 canonical 'Birch')
+
+        정규명을 수식어 제거보다 먼저 본다. 'Cattle epithelium' 에서 수식어만 지우면 'Cattle' 이 되는데,
+        레지스트리에서 Cattle 은 소 비듬(Cow dander, e4)의 별칭이다 — 소고기 단백 코드를 받으면 안 된다."""
         m = getattr(self, "snomed_ct_map", {}) or {}
         if not m:
             return None
@@ -217,12 +259,15 @@ class AllergenMapper:
             k = self._cdm_norm(cand)
             if k and k in m:
                 return m[k]
+        entry = self._registry_entry(name, korean)
+        if entry is not None:
+            for cand in (entry.canonical_name, entry.korean_name):
+                k = self._cdm_norm(cand)
+                if k and k in m:
+                    return m[k]
         # 'pollen/dander/protein …' 수식어를 흡수 (CDM 조회와 동일 규칙)
         for cand in (name, korean):
-            stripped = re.sub(
-                r"\b(pollen|dander|epithelium|protein|mix|mixture|allergen|hair|fur|feathers)\b",
-                "", cand or "", flags=re.I).strip()
-            k = self._cdm_norm(stripped)
+            k = self._cdm_norm(_QUALIFIER_RE.sub("", cand or ""))
             if k and k in m:
                 return m[k]
         return None
@@ -230,7 +275,35 @@ class AllergenMapper:
     def get_coding(self, name: str, korean: str = "") -> Optional[Dict[str, str]]:
         """FHIR code.coding 1건 생성. 우선순위:
         (1) 실제 SNOMED CT SCTID 매핑(사용자 검토) → (2) CDM(OMOP concept) → (3) 기존 snomed 필드.
-        vocabulary 에 따라 SNOMED/LOINC system URI 를 구분한다."""
+        vocabulary 에 따라 SNOMED/LOINC system URI 를 구분한다.
+
+        영문·한글 이름이 서로 다른 항원으로 풀리면 어느 쪽 코드도 쓰지 않는다(텍스트만, _names_conflict).
+        예전에는 두 이름을 차례로 정확 일치로 봐서, 'Peanut (f13)' / '호두' 행이 땅콩 이름에 호두 코드(256352005)를
+        달고 나갔다(검증 3차) — 어느 이름이 맞는지는 검토 화면에서 사람이 정한다."""
+        if self._names_conflict(name, korean):
+            logger.warning(f"영문·한글 이름이 다른 항원 — 코드 없이 내보냄: {name!r} / {korean!r}")
+            return None
+        return self._coding(name, korean)
+
+    def _names_conflict(self, name: str, korean: str) -> bool:
+        """영문 이름과 한글 이름이 서로 다른 항원을 가리키는가.
+        - 두 이름이 같은 코드를 주면 충돌이 아니다(레지스트리 별칭이 겹친 '옥수수가루'/'옥수수' 등).
+        - 레지스트리가 두 이름을 모두 알면 정규명이 다를 때 충돌이다. 한쪽에 코드가 없어도 그렇다 —
+          'Peanut' / '완두콩' 은 완두콩 코드가 없다고 땅콩 코드를 받으면 안 된다.
+        - 레지스트리가 한쪽만 알면 같은 코드 체계에서 코드가 다를 때만 충돌로 본다(체계가 다르면 같은 항원인지
+          알 수 없어 기존 순서를 따른다)."""
+        if not (name or "").strip() or not (korean or "").strip():
+            return False
+        by_en, by_ko = self._coding(name, ""), self._coding("", korean)
+        if by_en and by_ko and (by_en.get("system"), by_en.get("code")) == (by_ko.get("system"), by_ko.get("code")):
+            return False
+        en, ko = self.find_allergen(name), self.find_allergen(korean)
+        if en is not None and ko is not None:
+            return en.canonical_name != ko.canonical_name
+        return bool(by_en and by_ko and by_en.get("system") == by_ko.get("system"))
+
+    def _coding(self, name: str, korean: str = "") -> Optional[Dict[str, str]]:
+        """get_coding 의 조회 본체(이름 충돌 검사 없이)."""
         sct = self.sctid_find(name, korean)
         if sct:
             return dict(sct)
@@ -496,12 +569,15 @@ class AllergenMapper:
 
     def _same_antigen(self, text: str, allow_typo: bool) -> Optional[AllergenMapping]:
         """이름·한글명·별칭·OCR 변형 가운데 text 와 같은 항원인 것(same_antigen_name). 둘 이상의 항원에
-        걸리면 어느 것인지 알 수 없으므로 None."""
+        걸리면 어느 것인지 알 수 없으므로 None.
+
+        레지스트리에는 같은 정규명이 두 번 들어간 항목이 있다(Ragweed·Oak·Mugwort …). 같은 항원이므로
+        모호하다고 보지 않는다 — 예전에는 'Common ragweed pollen' 이 이 때문에 아무 항원으로도 풀리지 않았다."""
         found = None
         for entry in self.database.entries:
             names = [entry.canonical_name, entry.korean_name] + entry.aliases + entry.ocr_aliases
             if any(n and same_antigen_name(text, n, allow_typo=allow_typo) for n in names):
-                if found is not None and found is not entry:
+                if found is not None and found.canonical_name != entry.canonical_name:
                     return None
                 found = entry
         return found

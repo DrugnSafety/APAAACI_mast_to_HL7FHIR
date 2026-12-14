@@ -358,7 +358,7 @@ def session_detail(session_id: str):
     s = store.get_session(session_id)
     if not s:
         raise api_error(404, "not_found", "세션을 찾을 수 없습니다.")
-    st = store.localized_status(session_id)
+    st = store.localized_status(session_id, s["revision"])     # 이 입력(현재 판정)으로 만든 산출물만
     s["i18n"] = {lang: st.get(lang, {"status": "missing", "error": None, "updated_at": None})
                  for lang in LANGS}
     s["chat"] = store.list_chat(session_id)
@@ -380,6 +380,9 @@ def session_output(session_id: str, lang: str):
     out = _store().get_localized(session_id, lang)
     if not out:
         raise api_error(404, "not_found", "이 언어의 산출물이 없습니다.")
+    # stale(판정 차수 도입 전 산출물)은 지금 세션 입력과 짝이 맞는지 알 수 없다. 환자 경로는 내주지 않지만
+    # 관리자에게는 확인할 수 있게 보여 준다 — 대신 응답에 표시해 화면이 지금 결과로 읽지 않게 한다(astra-6.3 N-7).
+    out["stale"] = out["status"] == "stale"
     return out
 
 

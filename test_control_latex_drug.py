@@ -74,7 +74,10 @@ CONTROL_NAMES = [
 class TestControlsAreNotAllergens:
     @pytest.mark.parametrize("name,kind", CONTROL_NAMES)
     def test_control_row_never_becomes_an_allergen(self, client, name, kind):
-        rows = [_row(1, name, mean_mm=6, size_text="6x6"), _row(2, "Birch", mean_mm=5)]
+        # astra-6.3 CLIN-07: 음성 대조(생리식염수)가 6mm 로 반응하면 자작 5mm 는 대조 보정(3mm 이상 차이) 뒤 양성이
+        # 아니다. 이 테스트는 '대조 행이 알러젠이 되지 않는다'만 본다 — 음성 대조는 반응 없음(0mm)으로 둔다.
+        mm = 0 if kind == "negative" else 6
+        rows = [_row(1, name, mean_mm=mm, size_text=f"{mm}x{mm}"), _row(2, "Birch", mean_mm=5)]
         body = _body("SPT", rows)
         out = _post(client, "/api/classify", body)
 
@@ -114,7 +117,17 @@ class TestControlsAreNotAllergens:
         ai = [e["resource"]["code"]["text"] for e in fhir["allergy_intolerance_bundle"]["entry"]]
         obs = [e["resource"]["code"]["text"] for e in fhir["observation_bundle"]["entry"]]
         assert len(ai) == 1 and ai[0].startswith("Birch")
-        assert obs == ["Prick test - Birch"]
+        # 대조는 알러젠 검사 Observation 이 아니라 별도의 대조 측정 Observation 으로만 나간다(astra-6.3 FHIR-08)
+        assert [t for t in obs if t.startswith("Prick test - ")] == ["Prick test - Birch"]
+        assert [t for t in obs if not t.startswith("Prick test - ")] == [
+            {"positive": "Skin prick test positive control (histamine)",
+             "negative": "Skin prick test negative control (saline)",
+             "unspecified": "Skin prick test control"}[kind]]
+        # 그 대조 Observation 은 알러젠 결과처럼 보이지 않는다: 알러젠 component·POS/NEG 판정 코드가 없다
+        ctrl = [e["resource"] for e in fhir["observation_bundle"]["entry"]
+                if not e["resource"]["code"]["text"].startswith("Prick test - ")][0]
+        assert "component" not in ctrl
+        assert not any(i.get("coding") for i in ctrl.get("interpretation", []))
 
     @pytest.mark.parametrize("name,kind", CONTROL_NAMES)
     def test_negative_reading_control_is_not_a_tested_negative_allergen(self, client, name, kind):
@@ -156,9 +169,9 @@ class TestControlsAreNotAllergens:
 class TestControlValidityLine:
     ROWS = [_row(3, "Dermatophagoides farinae", mean_mm=7, size_text="7x7"), _row(4, "Birch", mean_mm=5)]
 
-    def _check(self, client, controls, patient=None):
+    def _check(self, client, controls, patient=None, positives=2):
         out = _post(client, "/api/classify", _body("SPT", controls + self.ROWS, patient))
-        assert out["summary"]["total_positive"] == 2
+        assert out["summary"]["total_positive"] == positives
         return out["control_check"], out
 
     def test_valid_test_says_so_plainly(self, client):
@@ -182,7 +195,11 @@ class TestControlValidityLine:
         assert "- ⚠️ 검사 대조:" in out["report_markdown"]
 
     def test_reactive_negative_control_is_a_caution(self, client):
-        check, _ = self._check(client, [_row(1, "Histamine", mean_mm=6), _row(2, "Saline", mean_mm=4)])
+        # astra-6.3 CLIN-07: 생리식염수 4mm — 진드기 7mm(차이 3mm)만 양성이다. 자작 5mm(차이 1mm)는 보정 전에만
+        # 양성이라 '판독 확인 필요'로 남는다.
+        check, out = self._check(client, [_row(1, "Histamine", mean_mm=6), _row(2, "Saline", mean_mm=4)],
+                                 positives=1)
+        assert [a["allergen_name"] for a in out["assessments"]] == ["Dermatophagoides farinae"]
         assert check["status"] == "caution"
         assert "음성 대조에도 반응이 있습니다(4mm)" in check["line_ko"] and "피부묘기증" in check["line_ko"]
         assert "양성 대조 반응 확인(6mm)" in check["line_ko"]
@@ -207,7 +224,9 @@ class TestControlValidityLine:
     def test_histamine_row_still_feeds_the_ah_ratio_component(self, client):
         body = _body("SPT", [_row(1, "Histamine", mean_mm=5)] + self.ROWS)
         fhir = _post(client, "/api/fhir", body)
-        obs = fhir["observation_bundle"]["entry"]
+        # 대조 측정 Observation(astra-6.3 FHIR-08)은 빼고 알러젠 Observation 만 본다
+        obs = [e for e in fhir["observation_bundle"]["entry"]
+               if e["resource"]["code"]["text"].startswith("Prick test - ")]
         assert [e["resource"]["code"]["text"] for e in obs] == ["Prick test - Dermatophagoides farinae",
                                                                  "Prick test - Birch"]
         ratios = [c["valueQuantity"]["value"] for e in obs for c in e["resource"]["component"]

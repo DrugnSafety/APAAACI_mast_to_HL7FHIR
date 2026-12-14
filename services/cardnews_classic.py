@@ -27,7 +27,7 @@ from models.schemas import (
     ScreeningProfile,
 )
 from services.knowledge_service import get_knowledge_service
-from utils.text_utils import trim_sentences
+from utils.text_utils import josa, trim_sentences
 from services.exposure_guidance_service import (
     NO_RELEVANT_NOTE_KO, NO_RELEVANT_TIPS_KO, allocated_tips, animal_guidance)
 from services import care_guidance_service as care_guidance
@@ -293,16 +293,74 @@ class ClassicCardNewsService:
                 e = by_food.setdefault(f, [])
                 if src not in e:
                     e.append(src)
-        if not by_food:
+        # 숨겨진 문항이라 버린 답에 심한 반응이 있었던 음식 — 확정하지 않는다. '실제로 증상이 확인된 음식' 칩에 넣지
+        # 않고 아래에 따로, 조건부 문장으로 싣는다(4차 검토: 증상 없다고 답한 사과가 '증상이 확인된' 목록에 섰다).
+        from services.questionnaire_service import unresolved_food_risks, unresolved_risk_sentence_ko
+        unresolved = unresolved_food_risks(assessments)
+        flagged, pending = set(), []          # 확정 음식 중 이전 답변도 있는 것 / 이전 답변에만 있는 음식
+        for u in unresolved:
+            hit = next((n for n in (u.get("food_ko"), u.get("food")) if n and n in by_food), None)
+            f = u.get("food_ko") or u.get("food")
+            if hit:
+                flagged.add(hit)
+            elif f and f not in pending:
+                pending.append(f)
+        if not by_food and not unresolved:
             return ""
+
+        def chip_note(food, trigs):
+            parts = [f'{" · ".join(trigs)} 교차반응'] if trigs else []
+            if food in flagged:
+                parts.append("이전 답변 · 진료 확인 필요")
+            return " · ".join(parts)
         rows = "".join(
             f'<div class="chip">🚫 <b>{_esc(food)}</b>'
-            f'<span class="chip-season">{_esc(" · ".join(trigs))} 교차반응</span></div>'
+            f'<span class="chip-season">{_esc(chip_note(food, trigs))}</span></div>'
             for food, trigs in by_food.items())
+        pending_html = ""
+        if unresolved:
+            # 증상이 확인됐다고 쓰지 않는다 — '이전 답변에 적혀 있었다'만 쓰고, 확인 전까지 먹지 말라는 행동은 그대로 둔다
+            chips = "".join(f'<div class="chip">🔎 <b>{_esc(f)}</b><span class="chip-season">진료 확인 필요</span></div>'
+                            for f in pending)
+            stop = (f'<p class="desc" style="margin-top:8px">⚠️ <b>{_esc(", ".join(pending))}</b>'
+                    f'{josa(pending[-1], "은는")} <b>익혀도 안전하다고 보지 마세요.</b> '
+                    f'진료에서 확인하기 전에는 다시 먹지 마세요.</p>') if pending else ""
+            pending_html = ('<div class="pending-foods" style="margin-top:14px">'
+                            '<p class="desc"><b>🔎 이전 답변에 심한 반응이 적혀 있어 진료실에서 확인이 필요한 음식</b></p>'
+                            + (f'<div class="chips">{chips}</div>' if chips else "")
+                            + f'<p class="desc" style="margin-top:8px">{_esc(unresolved_risk_sentence_ko(unresolved))}</p>'
+                            f'{stop}</div>')
+        # '익히면 증상이 줄어든다'는 교차반응 음식마다 모든 보고(교차반응 범위 + 같은 음식의 직접 판정)가 입·목 국소일
+        # 때만 쓴다 — 퀘스트 카드뉴스·리포트와 같은 규칙. 예전에는 아나필락시스가 있던 음식에도 늘 적었다(2026-12-12 검토).
+        from services.questionnaire_service import food_reports_lookup, food_scope_from_assessments, oral_only
+        reports = food_scope_from_assessments(assessments)
+        unsafe = [f for f in by_food if not oral_only(food_reports_lookup(reports, f))]
+        if not by_food:
+            cook_html = ""
+        elif unsafe:
+            cook_html = (f'<p class="desc" style="margin-top:8px">⚠️ <b>{_esc(", ".join(unsafe))}</b>'
+                         f'{josa(unsafe[-1], "은는")} 전신 반응이나 심한 증상이 있었거나 증상 범위를 알 수 없습니다. '
+                         f'<b>익혀도 안전하다고 보지 마세요.</b> 진료에서 확인하기 전에는 다시 먹지 마세요.</p>')
+        else:
+            cook_html = ('<p class="desc" style="margin-top:8px">💡 생과일·생채소는 <b>익히면 증상이 줄어드는</b> '
+                         '경우가 많지만, 견과·콩류는 익혀도 남을 수 있습니다.</p>')
         sev_html = ""
         if worst in ("systemic", "anaphylaxis"):
             sev_html = ('<p class="desc" style="margin-top:12px">🚨 <b>전신 반응 병력이 있습니다.</b> '
                         '반드시 피하시고, 응급약·응급 대처 계획을 담당 의료진과 상의하세요.</p>')
+        if not by_food:
+            # 이전 답변에만 있는 음식 — '증상이 확인된 음식' 제목·설명과 그 퀴즈(class "section oas")를 쓰지 않는다
+            return f"""
+        <div class="section oas pending">
+          <div class="tag">🍽️ 진료에서 확인할 음식</div>
+          <h2>이 음식은<br/>진료에서 확인하세요</h2>
+          {pending_html}
+          <p class="desc" style="margin-top:12px">⚠️ 음식은 꽃가루·진드기와 달리 <b>한 번에 많은 양</b>이
+          몸에 들어가고, <b>외식·가공식품에서 모르는 사이에</b> 먹게 되기 쉽습니다.
+          <b>원재료 표시를 꼭 확인</b>하세요.</p>
+          {sev_html}
+        </div>
+        """
         return f"""
         <div class="section oas">
           <div class="tag">🍽️ 반드시 주의할 음식</div>
@@ -313,8 +371,8 @@ class ClassicCardNewsService:
           <p class="desc" style="margin-top:12px">⚠️ 음식은 꽃가루·진드기와 달리 <b>한 번에 많은 양</b>이
           몸에 들어가고, <b>외식·가공식품에서 모르는 사이에</b> 먹게 되기 쉽습니다.
           <b>원재료 표시를 꼭 확인</b>하세요.</p>
-          <p class="desc" style="margin-top:8px">💡 생과일·생채소는 <b>익히면 증상이 줄어드는</b> 경우가 많지만,
-          견과·콩류는 익혀도 남을 수 있습니다.</p>
+          {cook_html}
+          {pending_html}
           {sev_html}
         </div>
         """

@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Dict, Any, Union
@@ -20,9 +21,23 @@ from pydantic import ValidationError
 from config.settings import Settings
 from models.schemas import (
     OCRResult, AllergenResult, TestType, PatientInfo, InterpretationType,
-    determine_interpretation,
+    determine_interpretation, parse_bound, bound_unit, parse_wheal_mean, class_bound_conflict, class_polarity,
 )
 from utils.allergen_mapper import get_allergen_mapper
+
+# 모델 호출 1회의 종료 사유(finish_reason) — 서비스가 싱글턴이라 요청(스레드)마다 따로 둔다.
+# 인스턴스가 아니라 모듈에 둔다: __init__ 을 거치지 않고 만든 서비스(테스트)에서도 쓸 수 있게.
+_CALL_STATE = threading.local()
+
+def _one_line(v):
+    """모델이 돌려준 문자열을 한 줄로 — 줄바꿈·탭·연속 공백을 공백 하나로, 제어 문자는 지운다. 문자열이 아니면 그대로."""
+    if not isinstance(v, str):
+        return v
+    return " ".join(re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", v).split()) or None
+
+
+# 영문명(코드 포함) 뒤에 공백을 두고 한글명만 이어지는 표기. 한글로 시작하거나 한글이 괄호 안에 있으면 해당 없다.
+_TRAILING_KOREAN = re.compile(r"^(?P<en>[^가-힣]*[A-Za-z][^가-힣]*?)\s+(?P<ko>[가-힣][가-힣\s/,·]*)$")
 
 # 알러젠이 아닌 요약/대조 행 (결과에서 제외)
 _NON_ALLERGEN_ROWS = ("total ige", "총 ige", "total-ige", "totalige")
@@ -89,7 +104,9 @@ REQUIRED JSON STRUCTURE:
     "test_date": "YYYY-MM-DD or null", "report_date": "YYYY-MM-DD or null",
     "facility": "testing lab / hospital / clinic name or null",
     "ordering_provider": "ordering doctor or referring org or null",
-    "patient_id_external": "printed chart/patient number or null"
+    "patient_id_external": "printed chart/patient number or null",
+    "histamine_mean_mm": "SPT only: mean (mm) of the Histamine / positive-control row's two measurements, e.g. 4.5x4 -> 4.25 — number, or null if not printed",
+    "negative_control_mean_mm": "SPT only: mean (mm) of the Saline / negative-control row — number, or null if not printed"
   },
   "results": [
     { "index": 1, "no": "the row number printed on the sheet (e.g. 62) or null if none",
@@ -247,6 +264,11 @@ Be exhaustive and accurate. Return the JSON only."""
                 try:
                     second, _ = self._read_once(model, prompt + HALVES_PROMPT_ADDENDUM, prep["halves"], backend)
                     dr_stats = merge_double_read(ocr_result, second)
+                    if (second.metadata or {}).get("truncated"):
+                        dr_stats["second_truncated"] = True
+                        md0 = dict(ocr_result.metadata or {})
+                        md0["truncated_second"] = True
+                        ocr_result.metadata = md0
                 except Exception as e:  # noqa: BLE001 — 두 번째 판독 실패는 첫 판독을 막지 않는다
                     logger.warning(f"두 번째 판독 실패: {e}")
                     dr_stats = {"error": str(e)[:200]}
@@ -271,18 +293,32 @@ Be exhaustive and accurate. Return the JSON only."""
 
     def _read_once(self, model: str, prompt: str, images_b64: list, backend: Optional[str] = None):
         """모델 1회 호출 → 파싱 → 항원 매핑. (OCRResult, 원본 JSON) 을 돌려준다."""
+        _CALL_STATE.finish_reason = None
         content = self._call_vision_model(model, prompt, images_b64, backend)
+        finish_reason = getattr(_CALL_STATE, "finish_reason", None)
         logger.info(f"OCR API 응답 길이: {len(content)} 문자")
-        try:
-            debug_dir = Path("output/debug")
-            debug_dir.mkdir(exist_ok=True, parents=True)
-            stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-            tag = re.sub(r'[^A-Za-z0-9.-]', '', model.replace(':', '-')) + ("-halves" if len(images_b64) > 1 else "")
-            (debug_dir / f"ocr_response_{stamp}_{tag}.json").write_text(content, encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            pass
+        # 모델 응답 원문에는 환자명·등록번호·검사 결과가 그대로 들어 있다. 예전에는 요청마다 output/debug 에
+        # 남겼고 지우는 경로가 없었다(2026-12-12 검토). 진단할 때만 OCR_DEBUG_DUMP=true 로 켠다.
+        if getattr(self.settings, "ocr_debug_dump", False):
+            try:
+                debug_dir = Path("output/debug")
+                debug_dir.mkdir(exist_ok=True, parents=True)
+                stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+                tag = re.sub(r'[^A-Za-z0-9.-]', '', model.replace(':', '-')) + ("-halves" if len(images_b64) > 1 else "")
+                (debug_dir / f"ocr_response_{stamp}_{tag}.json").write_text(content, encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
         data = self._extract_json(content)
+        salvaged = isinstance(data, dict) and bool(data.pop("_salvaged", False))
         result = self._parse_ocr_result(data)
+        # 출력 한도에서 끊겼거나(finish_reason='length') 잘린 JSON 에서 앞부분만 건진 판독은 '완전한 결과'가 아니다.
+        # 끊긴 자리 뒤의 행(양성일 수도 있다)은 번호 연속성 검사로도 안 보인다 — 문서 단위 표시로 남긴다.
+        if finish_reason == "length" or salvaged:
+            md = dict(result.metadata or {})
+            md["truncated"] = True
+            md["finish_reason"] = finish_reason
+            result.metadata = md
+            logger.warning(f"OCR 응답이 잘렸다(finish_reason={finish_reason}, 복구={salvaged}) — {len(result.results)}행만 읽힘")
         self._apply_allergen_mapping(result)
         return result, data
 
@@ -298,13 +334,35 @@ Be exhaustive and accurate. Return the JSON only."""
         # gpt-5·gpt-6 계열(luna/astra/sol 포함)은 temperature·max_tokens 를 거부하고 max_completion_tokens·reasoning_effort 를 받는다
         return (model or "").lower().startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
 
+    @staticmethod
+    def _same_antigen_or_unknown(english: str, korean: str) -> bool:
+        """영문명과 한글명이 같은 항원인가. 둘 다 목록에 있는데 서로 다른 항원이면 False.
+
+        'Peanut (f13) 호두' 에서 '호두' 를 한글명 칸으로 옮기면 코드 조회가 한글 정확 일치를 먼저 봐서
+        땅콩 행이 호두 코드로 나간다. 한쪽이라도 목록에 없으면 비교할 근거가 없으니 옮긴다."""
+        try:
+            from services.ocr_validation import names_conflict
+            return not names_conflict(english, korean)
+        except Exception:  # noqa: BLE001 — 목록을 못 읽으면 옮기지 않는 쪽이 안전하다
+            return False
+
     def _call_vision_model(self, model: str, prompt: str, images_b64: list,
                            backend: Optional[str] = None) -> str:
-        if (model or "").lower().startswith("gemini"):
-            return self._call_gemini(model, prompt, images_b64)
         from services import llm_backend
+        if (model or "").lower().startswith("gemini"):
+            # 연구실 서버를 명시해 놓고 모델 이름만 gemini 면 사진이 Google 로 나간다 — 멈춘다(2026-12-12 3차 검토).
+            if llm_backend.normalize(backend) == "ollama":
+                raise RuntimeError(f"연구실 서버(ollama)를 골랐는데 모델이 {model} 입니다 — 모델 설정을 확인하세요")
+            return self._call_gemini(model, prompt, images_b64)
         backend = llm_backend.normalize(backend) or llm_backend.active()
-        client = llm_backend.client(backend) or self.client
+        client = llm_backend.client(backend)
+        if client is None:
+            if backend != "openai":
+                # 고른 백엔드를 못 쓰면 멈춘다 — 예전에는 self.client(OpenAI)로 넘어가 '연구실 서버'를 고른
+                # 결과지 사진이 클라우드로 나갔다(2026-12-12 2차 검토).
+                raise RuntimeError(f"선택한 AI 엔진({backend})을 쓸 수 없습니다 — 설정을 확인하세요")
+            client = self.client
+        _CALL_STATE.finish_reason = None
         if backend == "ollama" and getattr(self.settings, "ollama_max_payload_kb", 0):
             # 연구실 서버 앞 nginx 의 요청 크기 한도(413) 안으로 — utils/image_preprocess.fit_payload 참고
             from utils.image_preprocess import fit_payload
@@ -353,6 +411,8 @@ Be exhaustive and accurate. Return the JSON only."""
         if backend == "openai":
             from services import llm_usage
             llm_usage.record(model, getattr(resp, "usage", None))     # 토큰 예산 장부
+        # 응답이 어떻게 끝났는지(stop / length)를 _read_once 가 읽는다 — 반환형(str)은 그대로 둔다
+        _CALL_STATE.finish_reason = getattr(resp.choices[0], "finish_reason", None)
         return resp.choices[0].message.content or ""
 
     def _call_gemini(self, model: str, prompt: str, images_b64: list) -> str:
@@ -377,6 +437,8 @@ Be exhaustive and accurate. Return the JSON only."""
             r.raise_for_status()
             break
         cands = r.json().get("candidates") or []
+        # MAX_TOKENS 로 끝나면 JSON 이 우연히 닫혀 있어도 뒤쪽 행이 없다 — _read_once 가 '잘린 판독'으로 표시한다
+        _CALL_STATE.finish_reason = "length" if (cands and cands[0].get("finishReason") == "MAX_TOKENS") else None
         return "".join(p.get("text", "") for p in (cands[0].get("content", {}).get("parts", []) if cands else []))
 
     def _extract_json(self, content: str) -> Dict[str, Any]:
@@ -440,6 +502,7 @@ Be exhaustive and accurate. Return the JSON only."""
         salvaged = self._salvage_partial_json(content)
         if salvaged and salvaged.get("results"):
             logger.warning(f"JSON이 잘렸으나 {len(salvaged['results'])}개 항목을 복구했습니다.")
+            salvaged["_salvaged"] = True      # _read_once 가 '불완전한 판독'으로 표시한다
             return salvaged
 
         # 시도 5: 기본 구조 반환 (test_type 은 원문에서 추정)
@@ -567,6 +630,19 @@ Be exhaustive and accurate. Return the JSON only."""
         
         return json_str
     
+    _INTERP_POSITIVE = {"positive", "pos", "양성", "阳性", "陽性", "+"}
+    _INTERP_NEGATIVE = {"negative", "neg", "음성", "阴性", "陰性", "-"}
+
+    @classmethod
+    def _explicit_interpretation(cls, raw) -> Optional[InterpretationType]:
+        """모델이 써 준 판정어 → 양성/음성. 낱말이 정확히 맞을 때만 — 'Not positive'·'양성 아님' 은 받지 않는다."""
+        token = str(raw or "").strip().lower().strip(".()[] ")
+        if token in cls._INTERP_POSITIVE:
+            return InterpretationType.POSITIVE
+        if token in cls._INTERP_NEGATIVE:
+            return InterpretationType.NEGATIVE
+        return None
+
     def _parse_ocr_result(self, data: Dict[str, Any]) -> OCRResult:
         """
         OCR 데이터를 OCRResult 객체로 파싱
@@ -599,15 +675,16 @@ Be exhaustive and accurate. Return the JSON only."""
                 _g = _g.strip().upper()[:1]
                 _g = {"M": "M", "F": "F", "남": "M", "여": "F"}.get(_g) or (
                     "M" if _g in ("남",) else "F" if _g in ("여",) else None)
+            # 모델이 돌려준 문자열은 한 줄로 편다 — 줄바꿈이 섞이면 리포트·FHIR·상담 프롬프트에서 줄이 갈라진다
             patient = PatientInfo(
-                name=patient_data.get('name'),
+                name=_one_line(patient_data.get('name')),
                 age=self._safe_int(patient_data.get('age')),
                 gender=_g,
                 test_date=patient_data.get('test_date'),
                 report_date=patient_data.get('report_date'),
-                facility=patient_data.get('facility'),
-                ordering_provider=patient_data.get('ordering_provider'),
-                patient_id_external=patient_data.get('patient_id_external'),
+                facility=_one_line(patient_data.get('facility')),
+                ordering_provider=_one_line(patient_data.get('ordering_provider')),
+                patient_id_external=_one_line(patient_data.get('patient_id_external')),
                 histamine_mean_mm=patient_data.get('histamine_mean_mm'),
                 negative_control_mean_mm=patient_data.get('negative_control_mean_mm')
             )
@@ -631,6 +708,16 @@ Be exhaustive and accurate. Return the JSON only."""
                     if not allergen_name:
                         allergen_name = item.get('name', '') or item.get('allergen', '') or f"Unknown_{idx+1}"
 
+                    allergen_name = _one_line(allergen_name) or f"Unknown_{idx+1}"
+
+                    # 'Peach (f95) 복숭아' — 영문명 뒤에 한글명을 붙여 쓰는 모델이 있다(qwen4:35b-a3b, 2026-12-12 실측).
+                    # 그대로 두면 목록 매핑이 안 붙는다. 한글 칸이 비어 있을 때만 뒤쪽 한글을 korean_name 으로 옮긴다.
+                    korean_name = _one_line(item.get('korean_name'))
+                    if not korean_name and isinstance(allergen_name, str):
+                        m_ko = _TRAILING_KOREAN.match(allergen_name.strip())
+                        if m_ko and self._same_antigen_or_unknown(m_ko.group("en"), m_ko.group("ko")):
+                            allergen_name, korean_name = m_ko.group("en").strip(), m_ko.group("ko").strip()
+
                     # 알러젠이 아닌 요약 행(Total IgE 등)은 제외
                     _norm_name = allergen_name.strip().lower().replace(" ", "")
                     if _norm_name.startswith("totalige") or _norm_name.startswith("total-ige") \
@@ -639,29 +726,24 @@ Be exhaustive and accurate. Return the JSON only."""
 
                     # interpretation: 명시적 Positive/Negative 가 있으면 사용,
                     # 없으면 Class/수치로부터 결정론적으로 유도
-                    interp_str = str(item.get('interpretation') or '')
-                    if any(x in interp_str for x in ['Positive', '양성', 'positive']):
-                        interpretation = InterpretationType.POSITIVE
-                    elif any(x in interp_str for x in ['Negative', '음성', 'negative']):
-                        interpretation = InterpretationType.NEGATIVE
-                    else:
-                        interpretation = None  # 아래에서 수치 기반으로 채움
-                    
+                    # 부분 문자열로 보면 'Not positive' 가 양성이 된다(2026-12-12 검토) — 낱말이 정확히 맞을 때만 받는다.
+                    explicit_interp = self._explicit_interpretation(item.get('interpretation'))
+
                     # SPT의 경우 size_text 처리
                     size_text = item.get('size_text')
                     mean_mm = self._safe_float(item.get('mean_mm'))
-                    
-                    # size_text가 "12.5x12" 형태인 경우 mean_mm 계산
-                    if size_text and 'x' in str(size_text).lower() and not mean_mm:
-                        try:
-                            parts = str(size_text).lower().replace('×', 'x').split('x')
-                            if len(parts) == 2:
-                                val1 = float(parts[0].strip())
-                                val2 = float(parts[1].strip())
-                                mean_mm = (val1 + val2) / 2
-                                logger.info(f"size_text에서 mean_mm 계산: {size_text} -> {mean_mm}")
-                        except:
-                            pass
+
+                    # size_text 가 '12.5x12'·'5×5'·'5*5' 형태면 두 지름의 평균을 계산한다.
+                    # 예전에는 ASCII 'x' 가 있을 때만 계산해서 '5×5' 가 평균 없는 행(판정 불가)이 됐다.
+                    # 표기가 풀리면 그 평균이 먼저다 — 프롬프트는 mean_mm 을 묻지 않는데 모델이 '5×5' 옆에
+                    # mean_mm 1 을 써 주면 판정이 뒤집힌다(2026-12-12 2차 검토).
+                    # 지름 하나만 적힌 표기('6'·'6 mm')도 같은 함수로 읽는다 — 구분 기호가 있을 때만 읽으면
+                    # size_text='6' 인 행이 평균 없는 행(판정 불가)이 되어 모델이 쓴 'Negative' 가 남는다.
+                    supplied_mean = mean_mm
+                    parsed_mean = parse_wheal_mean(size_text) if test_type == TestType.SPT or (
+                        size_text and re.search(r"[x×X*✕]", str(size_text))) else None
+                    if parsed_mean is not None:
+                        mean_mm = parsed_mean
                     
                     # SPT의 경우 value가 없으면 mean_mm 사용
                     raw_value = item.get('value')
@@ -681,51 +763,115 @@ Be exhaustive and accurate. Return the JSON only."""
                     value_raw = item.get('value_raw')
                     value_raw = str(value_raw).strip() if value_raw not in (None, "") else None
                     raw_conflict = False
+                    from services.ocr_validation import parse_printed_number, _COMPARATOR
                     if value_raw and test_type != TestType.SPT:
-                        from services.ocr_validation import parse_printed_number
                         printed = parse_printed_number(value_raw)
                         if printed is not None:
                             if value is None or abs(printed - value) > 1e-9:
                                 raw_conflict = value is not None
                                 value = printed
-                        elif value_raw.startswith("<") and not value_text:
-                            value_text, value = value_raw, None
-                    # '<0.15' 처럼 비교연산자가 붙은 표기는 수치로 승격하지 않는다
-                    if value_text and value_text.lstrip().startswith("<"):
+                        elif _COMPARATOR.match(value_raw):
+                            # 인쇄된 칸이 '<'·'>' 로 시작하면 구간이다. 풀리지 않는 표기('>1e-3')도 원문을 남기고
+                            # 모델이 따로 쓴 숫자는 버린다 — 남기면 그 숫자가 표시 없이 판정에 쓰인다(4차 검토).
+                            # 모델이 value_text 에 숫자만 옮겨 적었어도('1') 인쇄된 원문이 먼저다(5차 검토).
+                            # 풀리지 않은 원문에는 검증 단계가 bound_unparsed 표시를 단다.
+                            # 모델이 value_text 에 다른 구간('>1')을 적었어도 같다 — 인쇄 칸을 그대로 옮긴 쪽을 쓴다(6차 검토).
+                            value_text = value_raw
+                            value = None
+                    # '<0.15'·'>100' 처럼 비교연산자가 붙은 표기는 수치로 승격하지 않는다 — 구간이지 값이 아니다.
+                    # 풀리지 않는 구간 표기('>1e-3')도 같다: 옆에 온 숫자를 값으로 쓰지 않는다.
+                    # SPT 의 '<3 mm' 도 구간이다 — 3 을 팽진 크기로 쓰면 '3 미만'이 3mm 양성이 된다(6차 검토).
+                    if value_text and (parse_bound(value_text) is not None
+                                       or (test_type != TestType.SPT and _COMPARATOR.match(value_text))):
                         value = None
                     if test_type == TestType.SPT and not value and mean_mm:
                         value = mean_mm
+                    # 반대 방향도 채운다 — 프롬프트가 '숫자 하나면 value 에' 라고 시키므로 mean_mm 이 비어 온다.
+                    # 비워 두면 6mm 행이 판정 불가가 되고, 모델이 써 준 'Negative' 가 그대로 남는다.
+                    if test_type == TestType.SPT and mean_mm is None and value is not None and not size_text:
+                        mean_mm = value
+                    # 크기 표기가 풀렸으면 그 평균이 이 행의 값이다. 모델이 따로 준 숫자(value·mean_mm)가 다르면
+                    # 표기를 따르고 표시를 단다 — 화면·판정·FHIR 이 서로 다른 숫자를 쓰지 않게 한다(2026-12-12 3차 검토).
+                    size_conflict = False
+                    if test_type == TestType.SPT and parsed_mean is not None:
+                        size_conflict = any(n is not None and abs(n - parsed_mean) > 1e-9 for n in (value, supplied_mean))
+                        value = parsed_mean
+                    # SPT 칸에 '<3 mm'·'>5 mm' 처럼 구간이 찍혔으면 팽진 크기를 읽지 못한 행이다. 옆에 온 숫자(3·5)는
+                    # 구간의 끝값이지 크기가 아니므로 버리고, 구간 표기를 크기 칸에 남긴다 — 숫자만 지우면 빈칸
+                    # (반응 없음)이 되어 '>5 mm' 가 음성이 되고, 남기면 '<3 mm' 가 3mm 양성이 된다(2026-12-12 7차 검토).
+                    # 크기 칸이 제대로 읽혔으면(5×5) 그 값이 먼저다.
+                    if test_type == TestType.SPT and parsed_mean is None:
+                        printed_bound = next((str(t).strip() for t in (size_text, value_text, value_raw)
+                                              if t and _COMPARATOR.match(str(t))), None)
+                        if printed_bound:
+                            # 크기 칸이 비었거나 '반응 없음' 표기('-')면 구간 표기로 바꾼다 — '-' 를 두면 '>5 mm' 가
+                            # 음성이 된다(8차 검토). 그 밖의 풀리지 않는 표기('3+')는 이미 '읽지 못함'이라 그대로 둔다.
+                            from services.relevance_service import _SPT_NO_REACTION
+                            if str(size_text or "").strip().lower().replace(" ", "") in _SPT_NO_REACTION:
+                                size_text = printed_bound
+                            value = mean_mm = None
 
                     class_value = item.get('class')
                     if class_value is None:
                         class_value = item.get('class_value')
 
-                    # interpretation 이 명시되지 않았으면 Class/수치로부터 유도
-                    if interpretation is None:
-                        interpretation = determine_interpretation(
-                            test_type=test_type,
-                            mean_mm=mean_mm,
-                            class_value=class_value,
-                            value=value,
-                            histamine_control=patient.histamine_mean_mm,
-                        )
+                    # 수치 칸에 단위가 함께 찍혔으면('>100 (IU/L)') 그 단위가 이 행의 단위다 — 단위 칸의 값이나
+                    # 기본값 kU/L 보다 먼저다. 척도가 다른 단위를 kU/L 로 두면 0.1 kU/L 초과가 100 초과(양성)가 된다.
+                    row_unit = item.get('unit') or ('mm' if test_type == TestType.SPT else 'kU/L')
+                    if test_type != TestType.SPT:
+                        row_unit = bound_unit(value_text) or bound_unit(value_raw) or row_unit
+
+                    # 판정은 Class/수치(없으면 '>100' 같은 구간 표기)에서 결정론적으로 유도한다.
+                    # 모델이 써 준 판정어는 유도할 근거가 없을 때만 쓴다 — 수치와 다르면 수치를 따르고 표시를 단다.
+                    interpretation = determine_interpretation(
+                        test_type=test_type,
+                        mean_mm=mean_mm,
+                        class_value=class_value,
+                        value=value,
+                        histamine_control=patient.histamine_mean_mm,
+                        value_text=value_text,
+                    )
+                    # class 와 구간 표기가 반대(class 3 + '<0.35', P + '<0.35')면 판정하지 않는다. '근거 없음'과
+                    # 다르므로 모델이 쓴 판정어로 메우지 않는다 — 메우면 표시 없이 음성/양성이 된다(2026-12-12 3차 검토).
+                    contradiction = test_type != TestType.SPT and class_bound_conflict(class_value, value_text)
+                    # kU/L 척도가 아닌 단위(IU/L·ng/mL·모르는 단위)의 수치·구간은 0.35 경계로 판정하지 않는다 — 결과지가
+                    # 찍은 class 만 본다. 판정 단계(RelevanceService.result_status)와 같은 규칙이다(5차 검토).
+                    from services.relevance_service import RelevanceService
+                    off_scale = test_type != TestType.SPT and RelevanceService.off_scale_unit(row_unit)
+                    if off_scale:
+                        interpretation = {"positive": InterpretationType.POSITIVE,
+                                          "negative": InterpretationType.NEGATIVE}.get(
+                            class_polarity(class_value), InterpretationType.UNKNOWN)
+                    interp_conflict = False
+                    if explicit_interp is not None and not contradiction and not off_scale:
+                        if interpretation == InterpretationType.UNKNOWN:
+                            interpretation = explicit_interp
+                        elif interpretation in (InterpretationType.POSITIVE, InterpretationType.NEGATIVE) \
+                                and interpretation != explicit_interp:
+                            interp_conflict = True
 
                     result = AllergenResult(
                         index=item.get('index', idx + 1),
                         raw_text=item.get('raw_text', ''),
                         allergen_name=allergen_name,
-                        korean_name=item.get('korean_name'),
+                        korean_name=korean_name,
                         size_text=size_text,
                         mean_mm=mean_mm,
                         value=value,
                         value_text=value_text,
-                        unit=item.get('unit') or ('mm' if test_type == TestType.SPT else 'kU/L'),
+                        unit=row_unit,
                         class_value=class_value,
                         interpretation=interpretation,
                         printed_no=(str(item.get('no')).strip() if item.get('no') not in (None, "") else None),
                         value_raw=value_raw,
                         value_raw_conflict=raw_conflict,
                     )
+                    if interp_conflict:
+                        result.review_flags = list(result.review_flags or []) + ["interpretation_conflict"]
+                    if contradiction:
+                        result.review_flags = list(result.review_flags or []) + ["class_value_mismatch"]
+                    if size_conflict:
+                        result.review_flags = list(result.review_flags or []) + ["size_value_mismatch"]
                     results.append(result)
                 except Exception as e:
                     logger.warning(f"알레르겐 결과 파싱 오류 (index {idx}): {e}")

@@ -61,8 +61,12 @@
     { id: 'dex', name: '도감 완성', desc: '모든 양성 알러젠에 판정이 붙었어요', icon: '📖' },
   ];
 
+  // 이름·문항 id 로 찾는 표는 프로토타입 없는 객체다 — 결과지에서 읽은 알러젠 이름이 '__proto__' 여도
+  // Object.prototype 을 집어 환자 값을 그 위에 쓰지 않는다(새 환자를 시작해도 남던 문제, 2026-12-12 검증 2차).
+  const dict = () => Object.create(null);
+  const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
   function createState() {
-    return { xp: 0, stepsDone: {}, stagesDone: {}, chaptersDone: {}, answered: {}, discovered: {}, edits: 0, unsureUsed: false, badges: [], severeFlag: false };
+    return { xp: 0, stepsDone: dict(), stagesDone: dict(), chaptersDone: dict(), answered: dict(), discovered: dict(), edits: 0, unsureUsed: false, badges: [], severeFlag: false };
   }
   function levelFor(xp) {
     let i = 0;
@@ -76,13 +80,13 @@
     return Math.round((xp - l.min) / (l.next - l.min) * 100);
   }
   function completeStep(g, step) {
-    if (g.stepsDone[step]) return 0;
+    if (own(g.stepsDone, step)) return 0;
     g.stepsDone[step] = true; g.xp += XP.STEP; return XP.STEP;
   }
   // 퀘스트 안의 작은 단계(스테이지)를 넘길 때 주는 보상. 무엇을 골랐는지와 무관하게 1회만.
   function completeStage(g, id) {
-    if (!g.stagesDone) g.stagesDone = {};
-    if (g.stagesDone[id]) return 0;
+    if (!g.stagesDone) g.stagesDone = dict();
+    if (own(g.stagesDone, id)) return 0;
     g.stagesDone[id] = true; g.xp += XP.STAGE; return XP.STAGE;
   }
   // 감작 강도 별: MAST/UniCAP 은 class(1-2/3-4/5-6), SPT 는 팽진 mm(3~5/5~8/8+)
@@ -100,7 +104,10 @@
   function discover(g, rows, testType, catOf) {
     let gained = 0;
     rows.forEach(r => {
-      const key = r.allergen_name; if (!key || g.discovered[key]) return;
+      const key = r.allergen_name; if (!key) return;
+      const had = own(g.discovered, key) ? g.discovered[key] : null;
+      // 검토 표를 고친 뒤 다시 등록하면 카드의 검사값도 지금 표를 따른다(보상은 처음 한 번만)
+      if (had) { Object.assign(had, { name: r.korean_name || r.allergen_name, stars: starsFor(r, testType), value: r.value ?? r.mean_mm ?? null, unit: r.unit || null, cls: r.class_value ?? null }); return; }
       g.discovered[key] = { name: r.korean_name || r.allergen_name, category: r.category || (catOf ? catOf(r) : null) || 'other', stars: starsFor(r, testType), verdict: null,
         en: r.allergen_name, value: r.value ?? r.mean_mm ?? null, unit: r.unit || null, cls: r.class_value ?? null, no: Object.keys(g.discovered).length + 1 };
       if (gained < XP.DISCOVER_CAP) gained += XP.DISCOVER;
@@ -110,7 +117,7 @@
   function hasAnswer(v) { return Array.isArray(v) ? v.length > 0 : (v !== undefined && v !== null && v !== ''); }
   function answer(g, qid, value) {
     if (value === 'unsure' || (Array.isArray(value) && value.includes('unsure'))) g.unsureUsed = true;
-    if (g.answered[qid]) return 0;
+    if (own(g.answered, qid)) return 0;
     g.answered[qid] = true; g.xp += XP.ANSWER; return XP.ANSWER;
   }
   function chapterProgress(section, answers, isVisible) {
@@ -119,7 +126,7 @@
     return { answered: ans, visible: vis.length, done: vis.length > 0 && ans === vis.length };
   }
   function completeChapter(g, id) {
-    if (g.chaptersDone[id]) return 0;
+    if (own(g.chaptersDone, id)) return 0;
     g.chaptersDone[id] = true; g.xp += XP.CHAPTER; return XP.CHAPTER;
   }
   function noteEdit(g) { g.edits += 1; }
@@ -127,7 +134,8 @@
     const as = (classify && classify.assessments) || [];
     let severe = false;
     as.forEach(a => {
-      const d = g.discovered[a.allergen_name] || (g.discovered[a.allergen_name] = { name: a.korean_name || a.allergen_name, category: a.category || 'other', stars: 1, verdict: null });
+      const key = a.allergen_name;
+      const d = own(g.discovered, key) ? g.discovered[key] : (g.discovered[key] = { name: a.korean_name || a.allergen_name, category: a.category || 'other', stars: 1, verdict: null });
       d.verdict = a.relevance || 'not_assessed';
       if (a.strength && STRENGTH_STARS[a.strength]) d.stars = STRENGTH_STARS[a.strength];
       if (SEVERE_LEVELS.has(a.severity) || SEVERE_CROSS.has(a.crossreact_severity)) severe = true;
@@ -178,7 +186,10 @@
     if (!isNaN(c)) return { n: Math.max(0, Math.min(6, c)), max: 6, kind: 'class' };
     const v = parseFloat(a.test_value);
     if ((testType === 'SPT' || a.test_unit === 'mm') && !isNaN(v)) return { n: v >= 8 ? 3 : v >= 5 ? 2 : 1, max: 3, kind: 'wheal' };
-    return { n: STRENGTH_STARS[a.strength] || 1, max: 3, kind: 'strength' };
+    // 강도를 모르면(서버 strength null — 다른 척도 단위의 정성 class 등) 점을 그리지 않는다. 예전에는 1점(약함)을 그려
+    // 알 수 없는 반응 강도를 '약하다'고 보여 줬다(검증3 W5).
+    const s = Object.prototype.hasOwnProperty.call(STRENGTH_STARS, a.strength) ? STRENGTH_STARS[a.strength] : 0;
+    return { n: s, max: s ? 3 : 0, kind: 'strength' };
   }
   function strengthScore(a) {
     const c = parseInt(a.class_value), v = parseFloat(a.test_value);
@@ -228,6 +239,7 @@
   };
   const artLib = () => api.art || (typeof QuestArt !== 'undefined' ? QuestArt : null);
   function pipsHtml(p, aria) {
+    if (!p || !p.max) return '';      // 단계를 모른다 — 빈 점 줄도 그리지 않는다
     let h = '';
     for (let i = 0; i < p.max; i++) h += `<i class="${i < p.n ? 'on' : ''}"></i>`;
     return `<span class="pips pips-${p.max}" role="img" aria-label="${esc(aria || `${p.n} / ${p.max}`)}">${h}</span>`;

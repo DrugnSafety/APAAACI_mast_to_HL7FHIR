@@ -7,6 +7,10 @@ DB 는 두 개다.
 세션 id 하나가 입력한 검사결과, 만들어진 산출물, 상담 대화를 묶는다. 이메일을 주지 않은 요청은
 user_id 가 없는 익명 세션으로 남는다.
 
+판정 차수(revision): 같은 세션을 다시 판정할 때마다(환자가 결과를 고친 경우 등) 새 값을 받는다.
+언어별 산출물은 만든 판정 차수와 함께 저장하고, 세션의 현재 차수와 같은 행만 읽는다. 옛 입력으로
+돌던 번역이 늦게 끝나도 고친 결과의 리포트를 덮어쓰거나 다시 보이지 못하게 하려는 것이다.
+
 건강정보를 담으므로
   - DB 파일은 git 에 올리지 않는다(.gitignore 의 data/store/).
   - 이 모듈은 결과 내용을 로그에 남기지 않는다(세션 id·건수만).
@@ -24,10 +28,10 @@ import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from config.settings import settings
 
@@ -36,7 +40,8 @@ logger = logging.getLogger(__name__)
 LANGS = ("ko", "en", "zh")
 OUTPUT_FIELDS = ("report_markdown", "report_html", "report_document_html", "cardnews_html")
 # 산출물 상태: pending(대기) → running(생성 중) → ready | failed | skipped(번역 엔진 없음)
-STATUSES = ("pending", "running", "ready", "failed", "skipped")
+# stale: 판정 차수를 두기 전에 만든 다른 언어 산출물 — 고친 결과보다 옛 입력일 수 있어 내주지 않고 다시 만든다
+STATUSES = ("pending", "running", "ready", "failed", "skipped", "stale")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
                       r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
 
@@ -60,7 +65,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     positive_count INTEGER NOT NULL DEFAULT 0,
     has_outputs INTEGER NOT NULL DEFAULT 0,
     input_json TEXT NOT NULL,
-    summary_json TEXT
+    summary_json TEXT,
+    revision TEXT NOT NULL DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 0,
+    saved_attempt INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at);
@@ -107,7 +115,15 @@ CREATE TABLE IF NOT EXISTS admin_revoked_tokens (
 );
 """
 # 이미 만들어진 DB 에 나중에 추가된 열: (테이블, 열, 정의)
-_MAIN_MIGRATIONS = (("email_deliveries", "ip_hash", "TEXT"),)
+# revision 이 '' 인 행은 판정 차수를 두기 전에 저장된 것이다 — 옛 세션과 옛 산출물은 '' 끼리 짝이 맞는다.
+_MAIN_MIGRATIONS = (("email_deliveries", "ip_hash", "TEXT"),
+                    ("sessions", "revision", "TEXT NOT NULL DEFAULT ''"),
+                    ("sessions", "attempt", "INTEGER NOT NULL DEFAULT 0"),
+                    ("sessions", "saved_attempt", "INTEGER NOT NULL DEFAULT 0"))
+_I18N_MIGRATIONS = (("localized_outputs", "revision", "TEXT NOT NULL DEFAULT ''"),)
+# 산출물 DB 의 1회성 데이터 이전. 이름이 data_migrations 에 있으면 이미 한 것이다 — 열이 있는지로 판단하지 않는다
+# (2차 코드로 이미 열을 만든 DB 는 열은 있지만 옛 산출물 표시를 거치지 않았다. astra-6.3 R3-8).
+LEGACY_OUTPUTS_STALE = "2026-12-12_legacy_outputs_stale"
 # 발송 예약(pending)이 이 시간보다 오래되면 죽은 요청으로 보고 한도·수신자 고정 계산에서 뺀다
 EMAIL_PENDING_STALE = timedelta(minutes=10)
 # 세션 하나에 쌓을 수 있는 상담 메시지 수(질문·답변 각각 1건)
@@ -126,9 +142,18 @@ CREATE TABLE IF NOT EXISTS localized_outputs (
     assessments_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    revision TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, lang)
 );
+CREATE TABLE IF NOT EXISTS data_migrations (
+    name TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
 """
+# 판정 차수가 바뀐 행에 상태만 새로 쓸 때 옛 차수의 내용을 지운다(새 차수 표식 아래 옛 리포트가 남지 않게)
+_CONTENT_COLUMNS = (*OUTPUT_FIELDS, "assessments_json")
+_KEEP_CONTENT_OF_SAME_REVISION = ", ".join(
+    f"{col}=CASE WHEN revision=excluded.revision THEN {col} END" for col in _CONTENT_COLUMNS)
 
 
 def now_iso() -> str:
@@ -265,15 +290,49 @@ class Store:
             p.parent.mkdir(parents=True, exist_ok=True)
             _create_private(p)          # 연결을 열기 전에 0600 — SQLite 는 -wal/-shm 을 DB 파일 권한대로 만든다
         self._pools = {p: _ConnectionPool(p) for p in {self.main_path, self.i18n_path}}
+        def missing(c, migrations):
+            return [(t, col, decl) for t, col, decl in migrations
+                    if col not in {r["name"] for r in c.execute(f"PRAGMA table_info({t})")}]
+
         with self._main() as c:
             c.executescript(_MAIN_SCHEMA)
-            for table, column, decl in _MAIN_MIGRATIONS:
-                if column not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
-                    c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+            for table, column, decl in missing(c, _MAIN_MIGRATIONS):
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
         with self._i18n() as c:
             c.executescript(_I18N_SCHEMA)
+            def pending_data(c):
+                return not c.execute("SELECT 1 FROM data_migrations WHERE name=?",
+                                     (LEGACY_OUTPUTS_STALE,)).fetchone()
+
+            if missing(c, _I18N_MIGRATIONS) or pending_data(c):
+                # 열 추가와 옛 산출물 표시를 한 트랜잭션으로 — 중간에 죽어도 '열은 있는데 표시는 안 된' DB 가 남지 않는다.
+                # 여러 프로세스가 함께 떠도 한 번만 하도록 쓰기 잠금을 잡은 뒤 다시 확인한다.
+                c.execute("BEGIN IMMEDIATE")
+                for table, column, decl in missing(c, _I18N_MIGRATIONS):
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                if pending_data(c):
+                    self._mark_legacy_outputs_stale(c)
+                    c.execute("INSERT INTO data_migrations(name, applied_at) VALUES(?,?)",
+                              (LEGACY_OUTPUTS_STALE, now_iso()))
         for p in (self.main_path, self.i18n_path):
             _create_private(p)          # 건강정보 — 소유자만 읽고 쓴다(-wal/-shm 포함)
+
+    @staticmethod
+    def _mark_legacy_outputs_stale(c: sqlite3.Connection) -> None:
+        """1회성 데이터 이전(LEGACY_OUTPUTS_STALE): 판정 차수가 빈 산출물을 모두 stale 로 표시한다.
+        요청 언어 산출물도 포함한다. 내용은 두고 상태만 바꾼다.
+
+        왜: 차수를 두기 전에는 옛 입력으로 돌던 번역이 늦게 끝나 고친 결과의 리포트를 덮어쓸 수 있었다.
+        요청 언어 산출물도 안전하지 않다 — 첫 판정을 ko 로, 고친 판정을 en 으로 하면 첫 판정의 늦은 en 번역이
+        고친 판정의 en(이번 요청 언어) 산출물을 덮는다. 세션과 산출물의 차수가 모두 비어 있으면 어느 행이
+        덮였는지 알 근거가 없으므로, 고친 결과 대신 옛 양성 리포트를 내주는 쪽보다 다시 만드는 쪽을 고른다.
+        관리자 '번역 재시도'(ready 가 아닌 언어를 지금 입력으로 다시 만든다)나 다시 판정하면 새로 만든다.
+        한 번만 돈다 — 재시도로 다시 만든 산출물도 세션 차수가 빈 값이면 차수가 비어 있어, 매번 돌리면 또 숨긴다.
+        c 는 산출물 DB 쓰기 트랜잭션 안의 연결이다."""
+        n = c.execute("UPDATE localized_outputs SET status='stale', error='legacy_revision'"
+                      " WHERE revision='' AND status!='stale'").rowcount
+        if n:
+            logger.warning("판정 차수 도입 전 산출물 %d건을 stale 로 표시(다시 만들 때까지 내주지 않음)", n)
 
     def close(self) -> None:
         """풀의 연결을 모두 닫는다(쓰는 중인 연결은 반납될 때 닫힌다). 여러 번 불러도 된다."""
@@ -322,10 +381,24 @@ class Store:
                   "ON CONFLICT(email) DO UPDATE SET last_seen_at=excluded.last_seen_at", (email, ts, ts))
         return c.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()["id"]
 
+    @staticmethod
+    def _delivery_recipient(c: sqlite3.Connection, session_id: str) -> Optional[str]:
+        """익명 세션이 이미 묶인 받는 주소: 보낸(sent) 주소, 없으면 진행 중인(오래되지 않은 pending) 발송 예약 주소.
+
+        세션의 결과는 한 주소로만 간다. 연결(attach_user·save_session)과 발송 예약(reserve_email)이 모두
+        이 값을 같은 쓰기 트랜잭션 안에서 본다 — 예전에는 연결이 발송 예약을 보지 않아서, A 로 보내는 도중
+        B 를 연결하면 A 와 B 가 둘 다 결과를 받았다. 실패한 발송은 여기에 들지 않는다(예약을 풀어 준다)."""
+        stale = (datetime.now(timezone.utc) - EMAIL_PENDING_STALE).isoformat(timespec="seconds")
+        prior = c.execute(
+            "SELECT to_email FROM email_deliveries WHERE session_id=? AND (status='sent'"
+            " OR (status='pending' AND created_at>=?)) ORDER BY id LIMIT 1", (session_id, stale)).fetchone()
+        return prior["to_email"] if prior else None
+
     def attach_user(self, session_id: str, email: str) -> str:
         """익명 세션을 이메일 사용자에 연결한다. 이미 연결된 세션의 주소는 바꾸지 않는다.
+        다른 주소로 보냈거나 보내는 중인(발송 예약) 세션도 그 주소 말고는 연결하지 않는다.
 
-        돌려주는 값: "bound"(새로 연결했거나 같은 주소로 이미 연결됨) · "conflict"(다른 주소에 연결돼 있음)
+        돌려주는 값: "bound"(새로 연결했거나 같은 주소로 이미 연결됨) · "conflict"(다른 주소에 연결·발송돼 있음)
         · "not_found"(세션 없음)."""
         with self._main() as c:
             c.execute("BEGIN IMMEDIATE")
@@ -335,6 +408,8 @@ class Store:
                 return "not_found"
             if row["email"]:
                 return "bound" if row["email"] == email else "conflict"
+            if self._delivery_recipient(c, session_id) not in (None, email):
+                return "conflict"
             uid = self._upsert_user(c, email)
             c.execute("UPDATE sessions SET user_id=?, updated_at=? WHERE id=?", (uid, now_iso(), session_id))
             return "bound"
@@ -354,39 +429,56 @@ class Store:
 
     def save_session(self, *, session_id: Optional[str], email: Optional[str], lang: str, ui: str,
                      input_data: Dict[str, Any], summary: Optional[Dict[str, Any]] = None,
-                     assessments: Optional[List[Dict[str, Any]]] = None) -> str:
+                     assessments: Optional[List[Dict[str, Any]]] = None,
+                     revision: Optional[str] = None, attempt: Optional[int] = None) -> Optional[str]:
         """세션을 만들거나(없는 id·빈 id) 같은 id 로 다시 저장한다. 세션 id 를 돌려준다.
 
         이미 이메일에 연결된 세션은 email 을 줘도 연결을 바꾸지 않는다(세션 id 를 아는 제3자가
-        남의 세션을 자기 주소로 옮기지 못하게). assessments 가 None 이면 산출물 없음으로 표시하고
-        항원 목록은 건드리지 않는다."""
+        남의 세션을 자기 주소로 옮기지 못하게). 다른 주소로 보냈거나 보내는 중인 세션도 마찬가지다.
+        assessments 가 None 이면 산출물 없음으로 표시하고 항원 목록은 건드리지 않는다.
+
+        revision: 이 판정의 차수. 새 세션이거나 판정을 다시 저장할 때(assessments 가 있을 때) 세션의 현재
+        차수가 된다. 주지 않으면 새로 만든다. 호출부는 같은 값을 언어별 산출물 저장에 넘긴다.
+        attempt: begin_attempt 가 요청이 도착할 때 준 순번. 이보다 나중에 도착한 판정이 이미 저장했으면 아무것도
+        쓰지 않고 None 을 돌려준다(먼저 도착해 늦게 끝난 판정이 고친 판정을 덮어쓰지 않게). 저장하면 이 순번을
+        세션에 남긴다. 순번이 없는(None) 저장은 순번으로 저장된 적 없는 세션만 덮어쓸 수 있다 — 순번을 받지
+        못한 요청이 순번을 받아 저장한 판정을 덮지 못하게."""
         ocr = input_data.get("ocr") or {}
         patient = ocr.get("patient") or {}
         results = ocr.get("results") or []
         ts = now_iso()
+        revision = revision or uuid.uuid4().hex
         with self._main() as c:
             c.execute("BEGIN IMMEDIATE")
-            row = c.execute("SELECT user_id, has_outputs FROM sessions WHERE id=?",
+            row = c.execute("SELECT user_id, has_outputs, saved_attempt FROM sessions WHERE id=?",
                             (session_id,)).fetchone() if session_id else None
-            uid = row["user_id"] if row is not None and row["user_id"] else (
-                self._upsert_user(c, email) if email else None)
+            if row is not None and (row["saved_attempt"] > 0 if attempt is None
+                                    else row["saved_attempt"] >= attempt):
+                return None
+            if row is not None and row["user_id"]:
+                uid = row["user_id"]
+            elif email and (row is None or self._delivery_recipient(c, session_id) in (None, email)):
+                uid = self._upsert_user(c, email)
+            else:
+                uid = None
             if row is None:
                 session_id = uuid.uuid4().hex
                 c.execute(
                     "INSERT INTO sessions(id, user_id, created_at, updated_at, lang, ui, test_type, patient_name,"
-                    " result_count, positive_count, has_outputs, input_json, summary_json)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " result_count, positive_count, has_outputs, input_json, summary_json, revision)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (session_id, uid, ts, ts, lang, ui, ocr.get("test_type"), patient.get("name"),
                      len(results), len(assessments or []), 1 if assessments is not None else 0,
                      json.dumps(input_data, ensure_ascii=False),
-                     json.dumps(summary, ensure_ascii=False) if summary is not None else None))
+                     json.dumps(summary, ensure_ascii=False) if summary is not None else None, revision))
             elif assessments is not None:
                 c.execute(
                     "UPDATE sessions SET user_id=?, updated_at=?, lang=?, ui=?, test_type=?, patient_name=?,"
-                    " result_count=?, positive_count=?, has_outputs=1, input_json=?, summary_json=? WHERE id=?",
+                    " result_count=?, positive_count=?, has_outputs=1, input_json=?, summary_json=?, revision=?,"
+                    " saved_attempt=MAX(saved_attempt, ?) WHERE id=?",
                     (uid, ts, lang, ui, ocr.get("test_type"), patient.get("name"),
                      len(results), len(assessments), json.dumps(input_data, ensure_ascii=False),
-                     json.dumps(summary, ensure_ascii=False), session_id))
+                     json.dumps(summary, ensure_ascii=False), revision, attempt or 0, session_id))
             elif uid and not row["user_id"]:
                 c.execute("UPDATE sessions SET user_id=?, updated_at=? WHERE id=?", (uid, ts, session_id))
             if assessments is not None:
@@ -399,6 +491,22 @@ class Store:
                      for a in assessments])
         return session_id
 
+    def begin_attempt(self, session_id: Optional[str]) -> Optional[int]:
+        """같은 세션의 판정 요청이 도착했다고 등록하고 도착 순번(세션마다 1씩 오른다)을 돌려준다. 세션이 없으면 None.
+
+        판정은 몇 초~몇 분 걸린다. 같은 세션의 판정 두 개가 겹치면 나중에 도착한 쪽이 이긴다 —
+        save_session(attempt=…) 이 더 나중에 도착한 판정이 이미 저장했는지 같은 쓰기 트랜잭션에서 확인한다.
+        예전에는 먼저 시작한 판정(땅콩 양성)이 고친 판정(음성)보다 늦게 끝나면 고친 결과를 덮어썼다.
+        호출부는 요청이 도착하자마자(항원 목록 확인 같은 검증보다 먼저) 부른다. 검증에서 거절된 요청은
+        저장하지 않으므로, 순번을 받아 두어도 다른 판정의 저장을 막지 않는다."""
+        if not session_id:
+            return None
+        with self._main() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not c.execute("UPDATE sessions SET attempt=attempt+1 WHERE id=?", (session_id,)).rowcount:
+                return None
+            return c.execute("SELECT attempt FROM sessions WHERE id=?", (session_id,)).fetchone()["attempt"]
+
     @staticmethod
     def _session_row(r: sqlite3.Row, full: bool = False) -> Dict[str, Any]:
         d = {k: r[k] for k in ("id", "user_id", "created_at", "updated_at", "lang", "ui", "test_type",
@@ -409,6 +517,7 @@ class Store:
         if full:
             d["input"] = _loads(r["input_json"], {})
             d["summary"] = _loads(r["summary_json"])
+            d["revision"] = r["revision"]       # 이 입력·요약과 짝이 맞는 산출물을 읽을 때 넘긴다
         return d
 
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
@@ -485,13 +594,7 @@ class Store:
                             " WHERE s.id=?", (session_id,)).fetchone()
             if row is None:
                 return None, "session_not_found"
-            bound = row["email"]
-            if not bound:
-                prior = c.execute(
-                    "SELECT to_email FROM email_deliveries WHERE session_id=? AND (status='sent'"
-                    " OR (status='pending' AND created_at>=?)) ORDER BY id LIMIT 1",
-                    (session_id, stale)).fetchone()
-                bound = prior["to_email"] if prior else None
+            bound = row["email"] or self._delivery_recipient(c, session_id)
             if bound and bound != to_email:
                 return None, "recipient_mismatch"
 
@@ -516,11 +619,22 @@ class Store:
 
     def finish_email(self, delivery_id: int, status: str, *, lang: Optional[str] = None,
                      error: Optional[str] = None, attachments: Optional[List[str]] = None) -> None:
-        """예약한 발송 기록을 sent/failed 로 마무리한다."""
+        """예약한 발송 기록을 sent/failed 로 마무리한다.
+
+        sent 이면 같은 트랜잭션에서 익명 세션을 받은 주소의 사용자로 연결한다(발송 완료와 수신자 고정을 한 번에).
+        failed 는 연결하지 않는다 — 예약이 풀려 다른 주소로 다시 보낼 수 있다(잘못 친 주소 등)."""
         with self._main() as c:
+            c.execute("BEGIN IMMEDIATE")
             c.execute("UPDATE email_deliveries SET status=?, lang=?, error=?, attachments=? WHERE id=?",
                       (status, lang, (error or None) and error[:300], json.dumps(attachments or []),
                        delivery_id))
+            if status != "sent":
+                return
+            row = c.execute("SELECT d.session_id, d.to_email, s.user_id FROM email_deliveries d"
+                            " JOIN sessions s ON s.id=d.session_id WHERE d.id=?", (delivery_id,)).fetchone()
+            if row is not None and not row["user_id"]:
+                c.execute("UPDATE sessions SET user_id=?, updated_at=? WHERE id=?",
+                          (self._upsert_user(c, row["to_email"]), now_iso(), row["session_id"]))
 
     def list_emails(self, session_id: str) -> List[Dict[str, Any]]:
         with self._main() as c:
@@ -533,39 +647,74 @@ class Store:
 
     # ---------------- 언어별 산출물(별도 DB) ----------------
     def save_localized(self, session_id: str, lang: str, status: str,
-                       outputs: Optional[Dict[str, Any]] = None, error: Optional[str] = None) -> None:
-        """outputs 가 None 이면 상태·오류만 바꾸고 기존 내용은 둔다."""
-        ts = now_iso()
-        with self._i18n() as c:
-            if outputs is None:
-                c.execute(
-                    "INSERT INTO localized_outputs(session_id, lang, status, error, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?) ON CONFLICT(session_id, lang) DO UPDATE SET"
-                    " status=excluded.status, error=excluded.error, updated_at=excluded.updated_at",
-                    (session_id, lang, status, error, ts, ts))
-                return
-            c.execute(
-                "INSERT INTO localized_outputs(session_id, lang, status, error, report_markdown, report_html,"
-                " report_document_html, cardnews_html, assessments_json, created_at, updated_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id, lang) DO UPDATE SET"
-                " status=excluded.status, error=excluded.error, report_markdown=excluded.report_markdown,"
-                " report_html=excluded.report_html, report_document_html=excluded.report_document_html,"
-                " cardnews_html=excluded.cardnews_html, assessments_json=excluded.assessments_json,"
-                " updated_at=excluded.updated_at",
-                (session_id, lang, status, error, *[outputs.get(f) for f in OUTPUT_FIELDS],
-                 json.dumps(outputs.get("assessments") or [], ensure_ascii=False), ts, ts))
+                       outputs: Optional[Dict[str, Any]] = None, error: Optional[str] = None,
+                       *, revision: Optional[str] = None) -> bool:
+        """outputs 가 None 이면 상태·오류만 바꾸고 같은 판정 차수의 기존 내용은 둔다. 썼으면 True.
 
-    def localized_status(self, session_id: str) -> Dict[str, Dict[str, Any]]:
-        """{lang: {status, error, updated_at}} — 기록이 없는 언어는 빠진다."""
+        revision 을 주면 세션의 현재 판정 차수가 그 값일 때만 쓴다(주지 않으면 현재 차수로 쓴다).
+        세션이 없으면(삭제됨) 쓰지 않는다. 그래서 늦게 끝난 옛 번역은 고친 결과를 덮어쓰지 못하고,
+        지운 세션의 리포트를 별도 DB 에 되살리지도 못한다. 확인과 쓰기 사이에 다시 판정·삭제가 끼어들지
+        못하게, 본 DB 쓰기 잠금(BEGIN IMMEDIATE)을 쥔 채 산출물 DB 에 쓴다(잠그는 순서는 늘 본 DB → 산출물 DB)."""
+        ts = now_iso()
+        with self._main() as m:
+            m.execute("BEGIN IMMEDIATE")
+            row = m.execute("SELECT revision FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if row is None or (revision is not None and row["revision"] != revision):
+                return False
+            current = row["revision"]
+            # 두 DB 가 같은 파일이면 잠금을 쥔 이 연결로 쓴다(다른 연결은 이 잠금이 풀릴 때까지 못 쓴다)
+            with (nullcontext(m) if self.i18n_path == self.main_path else self._i18n()) as c:
+                if outputs is None:
+                    c.execute(
+                        "INSERT INTO localized_outputs(session_id, lang, status, error, created_at, updated_at,"
+                        " revision) VALUES(?,?,?,?,?,?,?) ON CONFLICT(session_id, lang) DO UPDATE SET"
+                        " status=excluded.status, error=excluded.error, updated_at=excluded.updated_at, "
+                        + _KEEP_CONTENT_OF_SAME_REVISION + ", revision=excluded.revision",
+                        (session_id, lang, status, error, ts, ts, current))
+                    return True
+                c.execute(
+                    "INSERT INTO localized_outputs(session_id, lang, status, error, report_markdown, report_html,"
+                    " report_document_html, cardnews_html, assessments_json, created_at, updated_at, revision)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id, lang) DO UPDATE SET"
+                    " status=excluded.status, error=excluded.error, report_markdown=excluded.report_markdown,"
+                    " report_html=excluded.report_html, report_document_html=excluded.report_document_html,"
+                    " cardnews_html=excluded.cardnews_html, assessments_json=excluded.assessments_json,"
+                    " updated_at=excluded.updated_at, revision=excluded.revision",
+                    (session_id, lang, status, error, *[outputs.get(f) for f in OUTPUT_FIELDS],
+                     json.dumps(outputs.get("assessments") or [], ensure_ascii=False), ts, ts, current))
+                return True
+
+    def _current_revision(self, session_id: str) -> Optional[str]:
+        with self._main() as c:
+            row = c.execute("SELECT revision FROM sessions WHERE id=?", (session_id,)).fetchone()
+        return row["revision"] if row else None
+
+    def localized_status(self, session_id: str, revision: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+        """{lang: {status, error, updated_at}} — 기록이 없는 언어는 빠진다.
+
+        판정 차수(revision, 주지 않으면 세션의 현재 차수)가 같은 행만 센다. 세션이 없으면 빈 dict."""
+        if revision is None:
+            revision = self._current_revision(session_id)
+            if revision is None:
+                return {}
         with self._i18n() as c:
             return {r["lang"]: {"status": r["status"], "error": r["error"], "updated_at": r["updated_at"]}
                     for r in c.execute("SELECT lang, status, error, updated_at FROM localized_outputs"
-                                       " WHERE session_id=?", (session_id,))}
+                                       " WHERE session_id=? AND revision=?", (session_id, revision))}
 
-    def get_localized(self, session_id: str, lang: str) -> Optional[Dict[str, Any]]:
+    def get_localized(self, session_id: str, lang: str, revision: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """한 언어의 산출물. 판정 차수(revision)가 같은 행만 돌려준다.
+
+        세션을 먼저 읽은 호출부는 그 세션의 revision 을 넘긴다 — 그래야 요약·FHIR 입력과 리포트가 같은
+        판정에서 나온다(사이에 다시 판정했으면 None). 주지 않으면 세션의 현재 차수를 쓰고, 세션이 없으면
+        (삭제됐는데 산출물만 남은 경우) None 이다."""
+        if revision is None:
+            revision = self._current_revision(session_id)
+            if revision is None:
+                return None
         with self._i18n() as c:
-            r = c.execute("SELECT * FROM localized_outputs WHERE session_id=? AND lang=?",
-                          (session_id, lang)).fetchone()
+            r = c.execute("SELECT * FROM localized_outputs WHERE session_id=? AND lang=? AND revision=?",
+                          (session_id, lang, revision)).fetchone()
         if not r:
             return None
         d = {k: r[k] for k in ("session_id", "lang", "status", "error", "created_at", "updated_at",
@@ -588,19 +737,47 @@ class Store:
 
     def purge_older_than(self, days: int) -> int:
         """마지막 저장이 days 일보다 오래된 세션과 그에 딸린 산출물·대화·발송 기록을 지운다.
-        세션이 하나도 남지 않은 사용자도 함께 지운다. 지운 세션 수를 돌려준다."""
-        if days <= 0:
-            return 0
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
-        with self._main() as c:
-            ids = [r["id"] for r in c.execute("SELECT id FROM sessions WHERE updated_at<?", (cutoff,))]
-        for sid in ids:
-            self.delete_session(sid)
-        with self._main() as c:
-            c.execute("DELETE FROM email_deliveries WHERE created_at<?", (cutoff,))
-            c.execute("DELETE FROM users WHERE last_seen_at<? AND NOT EXISTS"
-                      " (SELECT 1 FROM sessions s WHERE s.user_id=users.id)", (cutoff,))
+        세션이 하나도 남지 않은 사용자도 함께 지운다. 지운 세션 수를 돌려준다.
+
+        days 가 0 이하이면 세션은 지우지 않는다. 세션이 없는 산출물(고아)은 days 와 상관없이 지운다."""
+        ids: List[str] = []
+        if days > 0:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+            with self._main() as c:
+                ids = [r["id"] for r in c.execute("SELECT id FROM sessions WHERE updated_at<?", (cutoff,))]
+            for sid in ids:
+                self.delete_session(sid)
+            with self._main() as c:
+                c.execute("DELETE FROM email_deliveries WHERE created_at<?", (cutoff,))
+                c.execute("DELETE FROM users WHERE last_seen_at<? AND NOT EXISTS"
+                          " (SELECT 1 FROM sessions s WHERE s.user_id=users.id)", (cutoff,))
+        orphans = self.purge_orphan_outputs()
+        if orphans:
+            logger.info("세션이 없는 언어별 산출물 %d건 삭제", orphans)
         return len(ids)
+
+    def purge_orphan_outputs(self) -> int:
+        """본 DB 에 세션이 없는 언어별 산출물(별도 DB)을 지운다. 지운 세션 수를 돌려준다.
+
+        이 수정 전에는 세션을 지운 뒤 끝난 번역이 환자 리포트를 별도 DB 에 다시 넣었고, 보존 기간 정리는
+        본 DB 의 세션만 훑어서 그 행이 영영 남았다. 삭제 도중 프로세스가 죽어도 같은 행이 남는다.
+        세션 id 는 다시 쓰이지 않고 save_localized 는 없는 세션에 쓰지 않으므로, 여기서 고아로 본 행이
+        나중에 다시 주인을 찾는 일은 없다."""
+        with self._i18n() as c:
+            ids = [r["session_id"] for r in c.execute("SELECT DISTINCT session_id FROM localized_outputs")]
+        live = set()
+        with self._main() as c:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                live.update(r["id"] for r in c.execute(
+                    f"SELECT id FROM sessions WHERE id IN ({','.join('?' * len(chunk))})", chunk))
+        gone = [sid for sid in ids if sid not in live]
+        with self._i18n() as c:
+            for i in range(0, len(gone), 500):
+                chunk = gone[i:i + 500]
+                c.execute(f"DELETE FROM localized_outputs WHERE session_id IN ({','.join('?' * len(chunk))})",
+                          chunk)
+        return len(gone)
 
     # ---------------- 관리자 로그인 보조 ----------------
     def get_or_create_secret(self, name: str) -> str:
@@ -682,13 +859,14 @@ class Store:
             d = self._session_row(r)
             d["chat_count"] = r["chat_count"]
             items.append(d)
-        statuses = self._localized_status_many([d["id"] for d in items])
+        statuses = self._localized_status_many({r["id"]: r["revision"] for r in rows})
         for d in items:
             d["i18n"] = {lang: st for lang, st in statuses.get(d["id"], {}).items()}
         return {"total": total, "items": items}
 
-    def _localized_status_many(self, session_ids: Iterable[str]) -> Dict[str, Dict[str, str]]:
-        ids = list(session_ids)
+    def _localized_status_many(self, revisions: Dict[str, str]) -> Dict[str, Dict[str, str]]:
+        """{세션 id: 현재 판정 차수} → {세션 id: {lang: status}}. 현재 차수의 행만 센다."""
+        ids = list(revisions)
         out: Dict[str, Dict[str, str]] = {}
         if not ids:
             return out
@@ -696,9 +874,10 @@ class Store:
             for i in range(0, len(ids), 500):
                 chunk = ids[i:i + 500]
                 marks = ",".join("?" * len(chunk))
-                for r in c.execute(f"SELECT session_id, lang, status FROM localized_outputs"
+                for r in c.execute(f"SELECT session_id, lang, status, revision FROM localized_outputs"
                                    f" WHERE session_id IN ({marks})", chunk):
-                    out.setdefault(r["session_id"], {})[r["lang"]] = r["status"]
+                    if r["revision"] == revisions[r["session_id"]]:
+                        out.setdefault(r["session_id"], {})[r["lang"]] = r["status"]
         return out
 
     def stats(self, days: int = 30, tz_offset_minutes: int = 0) -> Dict[str, Any]:

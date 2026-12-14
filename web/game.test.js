@@ -148,7 +148,7 @@ test('levelPips: class 0-6, SPT wheal 1-3, otherwise strength', () => {
   assert.deepEqual(Game.levelPips({ class_value: '9' }, 'MAST'), { n: 6, max: 6, kind: 'class' });
   assert.deepEqual(Game.levelPips({ test_value: 6, test_unit: 'mm' }, 'SPT'), { n: 2, max: 3, kind: 'wheal' });
   assert.deepEqual(Game.levelPips({ strength: 'strong' }, 'UniCAP'), { n: 3, max: 3, kind: 'strength' });
-  assert.deepEqual(Game.levelPips({}, 'MAST'), { n: 1, max: 3, kind: 'strength' });
+  assert.deepEqual(Game.levelPips({}, 'MAST'), { n: 0, max: 0, kind: 'strength' });   // 강도를 모르면 점 없음(검증3 W5)
 });
 
 test('sortCards and dexSummary', () => {

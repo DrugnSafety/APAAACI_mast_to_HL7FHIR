@@ -359,9 +359,32 @@ def symptom_guidance(assessments, screening) -> List[Dict[str, Any]]:
             "avoid": avoid, "drugs": drugs,
             "notes": [t for t in (_shown(x) for x in s.get("drug_notes", [])) if t],
             "no_asthma": s.get("no_asthma_ko", "") if (o == "lower_airway" and "asthma" not in diseases) else "",
-            "urgent": s.get("urgent_ko", ""),
+            "urgent": _fill_emergency(s.get("urgent_ko", ""), screening),
         })
     return out
+
+
+def emergency_number_ko(screening) -> str:
+    """거주국의 응급번호(한국어 표기). 결과 챗봇과 같은 표(ResultChatService.EMERGENCY_NUMBERS)를 쓴다.
+    예전 리포트·카드의 전신 증상 안내는 119 로 고정돼, 미국 거주자도 119 를 부르라고 읽었다(2026-12-12 검토).
+    거주국을 모르거나 표에 없으면 '현지 응급번호 (한국 119, 미국 911)'."""
+    from services.result_chat_service import ResultChatService
+    table = ResultChatService.EMERGENCY_NUMBERS
+    country = str(getattr(screening, "residence_country", None) or "").upper()
+    return table.get(country, table[None])["ko"]
+
+
+def _fill_emergency(text: str, screening) -> str:
+    """안내 문장의 {emergency_number} 를 거주국 응급번호로 채운다."""
+    return text.replace("{emergency_number}", emergency_number_ko(screening)) if text else text
+
+
+def emergency_line_ko(screening) -> str:
+    """전신 반응(아나필락시스) 응급 안내 한 문단 — 리포트 '추적 관리'와 전신 증상 묶음이 같은 문장을 쓴다.
+    적신호는 하나만 있어도 행동하게 하고, 처방받은 에피네프린을 먼저 쓰게 한다."""
+    data = _load(TREATMENT_PATH) or {}
+    s = (data.get("symptoms") or {}).get("systemic") or {}
+    return _fill_emergency(s.get("urgent_ko", ""), screening)
 
 
 def symptom_groups(assessments, screening) -> List[List[Dict[str, Any]]]:
@@ -535,12 +558,23 @@ def sensitized_prevention(assessments, screening, tips: Tuple[int, str] = REPORT
                 optional, dup_opt = _fresh(G.get("optional", []), seen)
                 if (dup_low or dup_opt) and not (low or optional):
                     same = I["same_tpl_ko"].replace("{tips}", tips_name)
+            keep = G.get("keep_ko", "")
+            if G["kind"] == "food":
+                # 버린 답에 심한 반응이 적혀 있던 음식에는 '끊지 않는다'만 쓰지 않는다 — 음식 카드의 '진료에서 확인하기
+                # 전에는 다시 먹지 마세요'와 어긋난다(4차 검토). 그 음식만 짚어 확인 전까지 먹지 말라고 적는다.
+                from services.questionnaire_service import _same_food, unresolved_food_risks
+                risks = unresolved_food_risks(assessments)
+                risky = [_label(a) for a in members if any(_same_food(u, a) for u in risks)]
+                if risky:
+                    stop = (f"{_josa(', '.join(risky), '은', '는')} 이전 답변에 심한 반응이 적혀 있어 "
+                            f"진료에서 확인하기 전에는 다시 먹지 마세요.")
+                    keep = stop if len(risky) == len(members) else f"{keep} 다만 {stop}"
             out_groups[rel].append({
                 "key": key, "label": G["label_ko"], "emoji": G.get("emoji", "•"), "kind": G["kind"],
                 "names": [_label(a) for a in members], "low": low, "optional": optional,
                 "low_label": I["low_label_ko"], "optional_label": I["optional_label_ko"],
                 "reduce_note": G.get("reduce_note_ko", "") if (low or optional) else "", "same": same,
-                "keep": G.get("keep_ko", ""), "watch": G["watch_ko"],
+                "keep": keep, "watch": G["watch_ko"],
                 "action": "" if inhalant else G.get("action_ko", ""),
                 "report_watch": G.get("report_watch", True)})
 

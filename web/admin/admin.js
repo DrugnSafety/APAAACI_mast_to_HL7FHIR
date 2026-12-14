@@ -14,7 +14,8 @@
     return isNaN(d) ? esc(iso) : d.toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' });
   };
   const LANG_LABEL = { ko: '한국어', en: 'English', zh: '中文' };
-  const STATUS_LABEL = { ready: '완료', pending: '대기', running: '생성 중', failed: '실패', skipped: '건너뜀', missing: '없음' };
+  // stale: 판정 차수를 두기 전에 만든 다른 언어 산출물 — 서버가 내주지 않고 다시 만들 때까지 기다린다(store_service.STATUSES)
+  const STATUS_LABEL = { ready: '완료', pending: '대기', running: '생성 중', failed: '실패', skipped: '건너뜀', stale: '재생성 필요', missing: '없음' };
   const REL_LABEL = { clinically_relevant: '임상적 유의', sensitized_only: '감작만', indeterminate: '미확정', not_assessed: '미평가' };
   const SCREENING_LABEL = {
     allergic_diseases: '알레르기 질환', disease_other: '기타 질환', current_medications: '복용 약', medication_note: '약 메모',
@@ -206,8 +207,8 @@
 
   function renderStatusLists(s) {
     const lo = s.localized_outputs;
-    $('i18nStatus').innerHTML = `<ul class="legend">${['ready', 'pending', 'running', 'failed', 'skipped'].map((k) =>
-      `<li style="grid-template-columns:minmax(0,1fr) auto"><span><span class="pill ${k}">${STATUS_LABEL[k]}</span></span>
+    $('i18nStatus').innerHTML = `<ul class="legend">${['ready', 'pending', 'running', 'failed', 'skipped', 'stale'].map((k) =>
+      `<li style="grid-template-columns:minmax(0,1fr) auto"><span><span class="pill ${k}">${STATUS_LABEL[k] || esc(k)}</span></span>
         <span class="v">${nf.format(lo[k] || 0)}</span></li>`).join('')}</ul>`;
     $('mailStatus').innerHTML = `<ul class="legend">
       <li style="grid-template-columns:minmax(0,1fr) auto"><span><span class="pill ready">발송</span></span><span class="v">${nf.format(s.totals.emails_sent)}</span></li>
@@ -563,7 +564,8 @@
       if ($('outPdf')) { $('outPdf').disabled = false; $('outPdf').textContent = 'PDF 받기'; }
     });
 
-    if (st.status !== 'ready') {
+    // stale(판정 차수 도입 전 산출물)은 관리자가 확인할 수 있게 내용을 보여 준다 — 아래에서 '재생성 필요'를 먼저 알린다(서버 N-7)
+    if (st.status !== 'ready' && st.status !== 'stale') {
       body.innerHTML = `<div class="box"><p><b>${LANG_LABEL[d.lang]}</b> 산출물이 없습니다 — 상태:
         <span class="pill ${st.status}">${STATUS_LABEL[st.status] || esc(st.status)}</span>
         ${st.error ? `<span class="sub">(${esc(st.error)})</span>` : ''}</p>
@@ -585,23 +587,40 @@
       const out = d.cache[d.lang] || (d.cache[d.lang] = await api(
         `/api/admin/sessions/${encodeURIComponent(s.id)}/outputs/${d.lang}`));
       if (state.drawer !== d || !$('outBody')) return;
+      let content;
       if (d.view === 'markdown') {
-        const pre = document.createElement('pre');
-        pre.className = 'md box';
-        pre.textContent = out.report_markdown || '';
-        body.replaceChildren(pre);
+        content = document.createElement('pre');
+        content.className = 'md box';
+        content.textContent = out.report_markdown || '';
       } else {
-        const frame = document.createElement('iframe');
-        frame.className = 'frame';
-        frame.setAttribute('sandbox', '');           // 저장된 HTML 의 스크립트 실행·동일 출처 접근 차단
-        frame.setAttribute('referrerpolicy', 'no-referrer');
-        frame.title = d.view === 'report' ? '환자용 리포트' : '카드뉴스';
+        content = document.createElement('iframe');
+        content.className = 'frame';
+        content.setAttribute('sandbox', '');           // 저장된 HTML 의 스크립트 실행·동일 출처 접근 차단
+        content.setAttribute('referrerpolicy', 'no-referrer');
+        content.title = d.view === 'report' ? '환자용 리포트' : '카드뉴스';
         // sandbox 가 스크립트를 막으므로 <script> 는 미리 떼어 낸다(막힌 실행이 콘솔 오류로 남지 않게) — 카드뉴스는 스크립트 없이도 읽힌다
         const doc = new DOMParser().parseFromString((d.view === 'report' ? out.report_document_html : out.cardnews_html) || '', 'text/html');
         doc.querySelectorAll('script').forEach((el) => el.remove());
-        frame.srcdoc = '<!doctype html>' + doc.documentElement.outerHTML;
-        body.replaceChildren(frame);
+        content.srcdoc = '<!doctype html>' + doc.documentElement.outerHTML;
       }
+      if (!out.stale) { body.replaceChildren(content); return; }
+      // 서버가 stale 로 표시한 산출물: 지금 세션 입력과 짝이 맞는지 알 수 없다. 지금 결과로 읽지 않게 내용 위에 알리고 다시 생성하게 한다.
+      const note = document.createElement('div');
+      note.className = 'banner stale-note';
+      note.setAttribute('role', 'alert');
+      note.innerHTML = `<b>재생성 필요</b> — 판정 차수를 두기 전에 만든 산출물입니다. 지금 판정과 맞는지 알 수 없어 환자에게는 내주지 않습니다.
+        <button class="btn small" id="staleRetryBtn">다시 생성</button>`;
+      body.replaceChildren(note, content);
+      $('staleRetryBtn').addEventListener('click', async (e) => {
+        e.target.disabled = true;
+        e.target.textContent = '생성 중…';
+        try {
+          const r = await api(`/api/admin/sessions/${encodeURIComponent(s.id)}/i18n/retry`, { method: 'POST' });
+          s.i18n = r.langs;
+          d.cache = {};          // 다시 만든 언어의 옛 산출물을 다시 보여 주지 않는다
+        } catch (err) { showError(err); }
+        if (state.drawer === d) renderOutputs(panel);
+      });
     } catch (err) { body.innerHTML = `<p class="banner">${esc(err.message)}</p>`; }
   }
 
